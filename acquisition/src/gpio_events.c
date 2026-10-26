@@ -41,6 +41,7 @@ int gpio_events_init(gpio_events_t *events, const char *chip_path,
     memset(events, 0, sizeof(*events));
     events->max_event_fd = -1;
     events->ads_event_fd = -1;
+    events->prefer_ads_next = 0;
 
     events->chip = gpiod_chip_open(chip_path);
     if (!events->chip) return -errno;
@@ -69,40 +70,83 @@ fail:
     return ret;
 }
 
+
 int gpio_events_wait(gpio_events_t *events, int timeout_ms,
                      enum gpio_sensor_event *which)
 {
-    if (!events || !which) return -EINVAL;
+    if (!events || !which)
+        return -EINVAL;
+
     *which = GPIO_SENSOR_NONE;
 
     int ret = poll(events->poll_fds, 2, timeout_ms);
-    if (ret < 0) return -errno;
-    if (ret == 0) return 0;
 
-    /* Drain one event per ready request. The handler may call wait again for queued events. */
-    if (events->poll_fds[0].revents & POLLIN) {
-        struct gpiod_edge_event_buffer *buf = gpiod_edge_event_buffer_new(4);
-        if (!buf) return -ENOMEM;
-        int n = gpiod_line_request_read_edge_events(events->max_request, buf, 4);
-        gpiod_edge_event_buffer_free(buf);
-        if (n < 0) return -errno;
-        *which = GPIO_SENSOR_MAX30100;
+    if (ret < 0) {
+        if (errno == EINTR)
+            return -EINTR;
+        return -errno;
     }
 
-    if (events->poll_fds[1].revents & POLLIN) {
-        struct gpiod_edge_event_buffer *buf = gpiod_edge_event_buffer_new(4);
-        if (!buf) return -ENOMEM;
-        int n = gpiod_line_request_read_edge_events(events->ads_request, buf, 4);
-        gpiod_edge_event_buffer_free(buf);
-        if (n < 0) return -errno;
-        if (*which == GPIO_SENSOR_NONE) *which = GPIO_SENSOR_ADS1115;
-        /* If both are ready, caller should service both; see gpio_events_is_ready(). */
+    if (ret == 0)
+        return 0;
+
+    short max_events = events->poll_fds[0].revents;
+    short ads_events = events->poll_fds[1].revents;
+
+    if ((max_events | ads_events) & (POLLERR | POLLHUP | POLLNVAL))
+        return -EIO;
+
+    int max_ready = (max_events & POLLIN) != 0;
+    int ads_ready = (ads_events & POLLIN) != 0;
+
+    if (!max_ready && !ads_ready)
+        return 0;
+
+    /*
+     * If both are ready, alternate the selected sensor.
+     * Only consume the selected request's event queue.
+     */
+    int select_ads;
+
+    if (max_ready && ads_ready) {
+        select_ads = events->prefer_ads_next;
+        events->prefer_ads_next = !events->prefer_ads_next;
+    } else {
+        select_ads = ads_ready;
     }
 
-    events->poll_fds[0].revents = 0;
-    events->poll_fds[1].revents = 0;
+    struct gpiod_line_request *request;
+    enum gpio_sensor_event selected_event;
+
+    if (select_ads) {
+        request = events->ads_request;
+        selected_event = GPIO_SENSOR_ADS1115;
+    } else {
+        request = events->max_request;
+        selected_event = GPIO_SENSOR_MAX30100;
+    }
+
+    struct gpiod_edge_event_buffer *buf =
+        gpiod_edge_event_buffer_new(4);
+
+    if (!buf)
+        return -ENOMEM;
+
+    int n = gpiod_line_request_read_edge_events(
+        request, buf, 4);
+
+    gpiod_edge_event_buffer_free(buf);
+
+    if (n < 0)
+        return -errno;
+
+    if (n == 0)
+        return 0;
+
+    *which = selected_event;
     return 1;
 }
+
 
 void gpio_events_close(gpio_events_t *events)
 {

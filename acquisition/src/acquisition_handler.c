@@ -44,8 +44,8 @@ int acquisition_handler_run(void)
     if (ret < 0) { fprintf(stderr, "ADS1115 init not implemented/failed: %s\n", strerror(-ret)); goto cleanup; }
     ads_initialized = 1;
 
-    // ret = max30100_start(&max);
-    // if (ret < 0) { fprintf(stderr, "MAX30100 start failed: %s\n", strerror(-ret)); goto cleanup; }
+    ret = max30100_start(&max);
+    if (ret < 0) { fprintf(stderr, "MAX30100 start failed: %s\n", strerror(-ret)); goto cleanup; }
     ret = ads1115_ecg_start(&ads);
     if (ret < 0) { fprintf(stderr, "ADS1115 start failed: %s\n", strerror(-ret)); goto cleanup; }
 

@@ -10,6 +10,7 @@ typedef struct {
     struct gpiod_line_request *ads_request;
     int max_event_fd;
     int ads_event_fd;
+    int prefer_ads_next;
     struct pollfd poll_fds[2];
 } gpio_events_t;
 
