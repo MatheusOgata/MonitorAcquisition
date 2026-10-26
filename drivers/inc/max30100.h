@@ -16,8 +16,6 @@ typedef struct {
 typedef struct {
     max30100_sample_t samples[MAX30100_FIFO_CAPACITY];
     size_t sample_count;
-    float temperature_c;
-    int temperature_valid;
 } max30100_data_t;
 
 typedef struct {

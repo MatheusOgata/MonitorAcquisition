@@ -17,25 +17,21 @@
 #define MAX30100_REG_MODE_CONFIG      0x06
 #define MAX30100_REG_SPO2_CONFIG      0x07
 #define MAX30100_REG_LED_CONFIG       0x09
-#define MAX30100_REG_TEMP_INTEGER     0x16
-#define MAX30100_REG_TEMP_FRACTION    0x17
 
 /* Interrupt enable: A_FULL only (bit 7). */
 #define MAX30100_INT_ENABLE_A_FULL    0x80
 
 /* MODE_CONFIG */
 #define MAX30100_MODE_SPO2            0x03
-#define MAX30100_MODE_TEMP_EN         0x08
 #define MAX30100_MODE_RESET           0x40
 
 /* 50 SPS, 800 us pulse width, 15-bit ADC. */
 #define MAX30100_SPO2_CONFIG_VALUE    0x02
+#define MAX30100_RESET_POLL_INTERVAL_NS 1000000L
 
 /* RED and IR LED current: 30.6 mA each. */
 #define MAX30100_LED_CONFIG_VALUE     0x99
 
-#define MAX30100_TEMP_POLL_INTERVAL_NS 1000000L
-#define MAX30100_TEMP_TIMEOUT_NS      100000000L
 
 static int max30100_read_u8(
     max30100_t *sensor,
@@ -172,73 +168,6 @@ static int max30100_drain_fifo(
     return 0;
 }
 
-static int max30100_read_temperature(
-    max30100_t *sensor,
-    float *temperature_c)
-{
-    const struct timespec delay = {
-        .tv_sec = 0,
-        .tv_nsec = MAX30100_TEMP_POLL_INTERVAL_NS
-    };
-
-    uint64_t elapsed_ns = 0;
-    uint8_t mode;
-    uint8_t integer_raw;
-    uint8_t fraction_raw;
-    int ret;
-
-    ret = max30100_read_u8(
-        sensor, MAX30100_REG_MODE_CONFIG, &mode);
-    if (ret < 0)
-        return ret;
-
-    ret = max30100_write_u8(
-        sensor,
-        MAX30100_REG_MODE_CONFIG,
-        (uint8_t)(mode | MAX30100_MODE_TEMP_EN));
-    if (ret < 0)
-        return ret;
-
-    do
-    {
-        while (nanosleep(&delay, NULL) < 0)
-        {
-            if (errno != EINTR)
-                return -errno;
-        }
-
-        elapsed_ns += MAX30100_TEMP_POLL_INTERVAL_NS;
-
-        ret = max30100_read_u8(
-            sensor, MAX30100_REG_MODE_CONFIG, &mode);
-        if (ret < 0)
-            return ret;
-
-        if ((mode & MAX30100_MODE_TEMP_EN) == 0)
-            break;
-
-    } while (elapsed_ns < MAX30100_TEMP_TIMEOUT_NS);
-
-    if (mode & MAX30100_MODE_TEMP_EN)
-        return -ETIMEDOUT;
-
-    ret = max30100_read_u8(
-        sensor, MAX30100_REG_TEMP_INTEGER, &integer_raw);
-    if (ret < 0)
-        return ret;
-
-    ret = max30100_read_u8(
-        sensor, MAX30100_REG_TEMP_FRACTION, &fraction_raw);
-    if (ret < 0)
-        return ret;
-
-    *temperature_c =
-        (float)(int8_t)integer_raw
-        + (float)(fraction_raw & 0x0F) * 0.0625f;
-
-    return 0;
-}
-
 int max30100_init(max30100_t *sensor, i2c_bus_t *bus)
 {
     uint8_t status;
@@ -304,7 +233,7 @@ int max30100_start(max30100_t *sensor)
 
         const struct timespec delay = {
             .tv_sec = 0,
-            .tv_nsec = MAX30100_TEMP_POLL_INTERVAL_NS
+            .tv_nsec = MAX30100_RESET_POLL_INTERVAL_NS
         };
 
         while (nanosleep(&delay, NULL) < 0)
@@ -413,35 +342,13 @@ int max30100_read_fifo(
 
     memset(data, 0, sizeof(*data));
 
+    /* INT_STATUS é read-to-clear; a leitura também limpa os flags. */
     ret = max30100_read_u8(
         sensor, MAX30100_REG_INT_STATUS, &status);
     if (ret < 0)
         return ret;
 
-    ret = max30100_drain_fifo(sensor, data);
-    if (ret < 0)
-        return ret;
-
-    if (data->sample_count > 0)
-    {
-        ret = max30100_read_temperature(
-            sensor, &data->temperature_c);
-
-        if (ret == 0)
-        {
-            data->temperature_valid = 1;
-
-            ret = max30100_drain_fifo(sensor, data);
-            if (ret < 0)
-                return ret;
-        }
-        else
-        {
-            data->temperature_valid = 0;
-        }
-    }
-
-    return 0;
+    return max30100_drain_fifo(sensor, data);
 }
 
 void max30100_deinit(max30100_t *sensor)

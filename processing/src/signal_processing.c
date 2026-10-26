@@ -1,4 +1,3 @@
-
 #define _POSIX_C_SOURCE 200809L
 
 #include "signal_processing.h"
@@ -9,8 +8,8 @@
 #include <string.h>
 #include <time.h>
 
-/* Adjust this value to match the MAX30100 configuration. */
-#define PPG_SAMPLE_RATE_HZ             100U
+/* Deve corresponder ao MAX30100_SPO2_CONFIG_VALUE = 0x02 (50 SPS). */
+#define PPG_SAMPLE_RATE_HZ             50U
 #define PPG_WINDOW_SECONDS             4U
 #define PPG_WINDOW_SIZE                (PPG_SAMPLE_RATE_HZ * PPG_WINDOW_SECONDS)
 
@@ -25,19 +24,14 @@
 #define SIGNAL_PROCESSING_PRINT_INTERVAL_NS (2ULL * 1000000000ULL)
 
 /*
- * Experimental PPG processing.
+ * Processamento experimental de PPG.
  *
- * Assumptions:
- * - MAX30100 is configured for 100 samples/s.
- * - FIFO samples contain 15-bit IR and RED values.
- * - SpO2 equation is an empirical approximation, not a calibrated
- *   medical measurement.
+ * - MAX30100 configurado para 50 amostras/s.
+ * - Cada amostra contém valores IR e RED de 15 bits.
+ * - A estimativa de SpO2 é aproximada e não é uma medição clínica.
  */
 
 typedef struct {
-    float temperature_c;
-    int temperature_valid;
-
     int heart_rate_bpm;
     int heart_rate_valid;
 
@@ -88,12 +82,6 @@ static void signal_processing_print_status(void)
 
     printf("\n========== Monitor ==========\n");
 
-    if (state.temperature_valid)
-        printf("Temperatura : %.2f C (sensor)\n",
-               state.temperature_c);
-    else
-        printf("Temperatura : N/A\n");
-
     if (state.heart_rate_valid)
         printf("Frequencia  : %d bpm (estimativa)\n",
                state.heart_rate_bpm);
@@ -130,20 +118,15 @@ static void signal_processing_calculate_ppg(void)
     uint16_t ir[PPG_WINDOW_SIZE];
     uint16_t red[PPG_WINDOW_SIZE];
 
-    size_t count = state.sample_count;
-    size_t start;
-
-    if (count < PPG_WINDOW_SIZE)
+    if (state.sample_count < PPG_WINDOW_SIZE)
         return;
 
     /*
-     * Reconstruct the ring buffer in chronological order.
-     * write_index points to the next position to be written.
+     * Reconstrói o buffer circular em ordem cronológica.
+     * write_index aponta para a próxima posição a ser escrita.
      */
-    start = state.write_index;
-
     for (size_t i = 0; i < PPG_WINDOW_SIZE; ++i) {
-        size_t index = (start + i) % PPG_WINDOW_SIZE;
+        size_t index = (state.write_index + i) % PPG_WINDOW_SIZE;
         ir[i] = state.ir_buffer[index];
         red[i] = state.red_buffer[index];
 
@@ -167,10 +150,7 @@ static void signal_processing_calculate_ppg(void)
         return;
     }
 
-    /*
-     * AC components: RMS of the signal after removing its DC level.
-     * This is a simple approximation for an educational implementation.
-     */
+    /* RMS do sinal AC após a remoção do nível DC. */
     for (size_t i = 0; i < PPG_WINDOW_SIZE; ++i) {
         double ir_ac = (double)ir[i] - ir_mean;
         double red_ac = (double)red[i] - red_mean;
@@ -185,10 +165,7 @@ static void signal_processing_calculate_ppg(void)
         double red_ac_rms =
             sqrt(red_ac_squared_sum / (double)PPG_WINDOW_SIZE);
 
-        /*
-         * Heart-rate estimation from local IR maxima.
-         * The threshold is adaptive to the signal amplitude.
-         */
+        /* Estimativa da frequência cardíaca por máximos locais no IR. */
         if ((ir_max - ir_min) >= PPG_MIN_AC_AMPLITUDE) {
             double threshold =
                 ir_mean + 0.20 * (ir_max - ir_min);
@@ -210,8 +187,7 @@ static void signal_processing_calculate_ppg(void)
                     PPG_MIN_PEAK_DISTANCE_SAMPLES)
                     continue;
 
-                if (peak_count <
-                    sizeof(peaks) / sizeof(peaks[0])) {
+                if (peak_count < sizeof(peaks) / sizeof(peaks[0])) {
                     peaks[peak_count++] = i;
                     last_peak = i;
                     have_last_peak = 1;
@@ -223,9 +199,7 @@ static void signal_processing_calculate_ppg(void)
                 size_t interval_count = 0;
 
                 for (size_t i = 1; i < peak_count; ++i) {
-                    size_t interval =
-                        peaks[i] - peaks[i - 1U];
-
+                    size_t interval = peaks[i] - peaks[i - 1U];
                     double bpm =
                         60.0 * (double)PPG_SAMPLE_RATE_HZ /
                         (double)interval;
@@ -242,8 +216,7 @@ static void signal_processing_calculate_ppg(void)
                         interval_sum / (double)interval_count;
 
                     state.heart_rate_bpm =
-                        (int)(60.0 *
-                              (double)PPG_SAMPLE_RATE_HZ /
+                        (int)(60.0 * (double)PPG_SAMPLE_RATE_HZ /
                               mean_interval + 0.5);
                     state.heart_rate_valid = 1;
                 } else {
@@ -257,20 +230,15 @@ static void signal_processing_calculate_ppg(void)
         }
 
         /*
-         * Ratio-of-ratios SpO2 approximation:
-         *
          * R = (RED_AC / RED_DC) / (IR_AC / IR_DC)
          * SpO2 ~= 110 - 25 * R
-         *
-         * This equation is empirical and must not be treated as
-         * a calibrated or clinically validated measurement.
+         * Aproximação empírica, não calibrada clinicamente.
          */
         if (ir_ac_rms >= PPG_MIN_AC_AMPLITUDE &&
             red_ac_rms >= PPG_MIN_AC_AMPLITUDE) {
             double ratio =
                 (red_ac_rms / red_mean) /
                 (ir_ac_rms / ir_mean);
-
             double spo2 = 110.0 - (25.0 * ratio);
 
             if (spo2 >= PPG_MIN_SPO2_PERCENT &&
@@ -295,11 +263,6 @@ void signal_processing_process_ppg(const max30100_data_t *data)
 {
     if (data == NULL)
         return;
-
-    if (data->temperature_valid) {
-        state.temperature_c = data->temperature_c;
-        state.temperature_valid = 1;
-    }
 
     for (size_t i = 0; i < data->sample_count; ++i) {
         state.ir_buffer[state.write_index] = data->samples[i].ir;
