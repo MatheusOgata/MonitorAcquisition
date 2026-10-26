@@ -10,6 +10,9 @@
 #include <stdio.h>
 #include <string.h>
 
+#define ACQUISITION_EVENT_BUFFER_SIZE 32U
+
+
 static volatile sig_atomic_t g_running = 1;
 static void stop_handler(int signo) { (void)signo; g_running = 0; }
 
@@ -21,6 +24,7 @@ int acquisition_handler_run(void)
     max30100_t max = {0};
     ads1115_ecg_t ads = {0};
     int max_initialized = 0, ads_initialized = 0, gpio_initialized = 0;
+    gpio_event_t event_buffer[ACQUISITION_EVENT_BUFFER_SIZE];
 
     signal(SIGINT, stop_handler);
     signal(SIGTERM, stop_handler);
@@ -28,12 +32,21 @@ int acquisition_handler_run(void)
     ret = i2c_bus_open(&bus, "/dev/i2c-5");
     if (ret < 0) { fprintf(stderr, "I2C open failed: %s\n", strerror(-ret)); goto cleanup; }
 
-    /*
-     * gpiochip0 offsets are BCM GPIO numbers on the current target, confirmed
-     * by gpioinfo: GPIO16 and GPIO20 are lines 16 and 20.
-     */
-    ret = gpio_events_init(&gpio, "/dev/gpiochip0", 16, 20);
-    if (ret < 0) { fprintf(stderr, "GPIO event init failed: %s\n", strerror(-ret)); goto cleanup; }
+    const unsigned int gpio_offsets[] = {16, 20};
+
+    ret = gpio_events_init(
+        &gpio,
+        "/dev/gpiochip0",
+        gpio_offsets,
+        sizeof(gpio_offsets) / sizeof(gpio_offsets[0]),
+        "monitor-acquisition");
+
+    if (ret < 0) {
+        fprintf(stderr, "GPIO event init failed: %s\n",
+                strerror(-ret));
+        goto cleanup;
+    }
+
     gpio_initialized = 1;
 
     ret = max30100_init(&max, &bus);
@@ -52,23 +65,55 @@ int acquisition_handler_run(void)
     signal_processing_init();
 
     while (g_running) {
-        enum gpio_sensor_event event = GPIO_SENSOR_NONE;
-        ret = gpio_events_wait(&gpio, -1, &event);
-        if (ret == -EINTR) continue;
-        if (ret < 0) { fprintf(stderr, "GPIO wait failed: %s\n", strerror(-ret)); break; }
-        if (ret == 0) continue;
+        ret = gpio_events_wait(
+            &gpio, -1,
+            event_buffer,
+            ACQUISITION_EVENT_BUFFER_SIZE);
 
-        if (event == GPIO_SENSOR_MAX30100) {
-            max30100_data_t data;
-            memset(&data, 0, sizeof(data));
-            ret = max30100_read_fifo(&max, &data);
-            if (ret < 0) fprintf(stderr, "MAX30100 FIFO read failed: %s\n", strerror(-ret));
-            else signal_processing_process_ppg(&data);
-        } else if (event == GPIO_SENSOR_ADS1115) {
-            ecg_sample_t sample;
-            ret = ads1115_ecg_read_conversion(&ads, &sample);
-            if (ret < 0) fprintf(stderr, "ADS1115 read failed: %s\n", strerror(-ret));
-            else signal_processing_process_ecg(&sample);
+        if (ret == -EINTR)
+            continue;
+
+        if (ret < 0) {
+            fprintf(stderr, "GPIO wait failed: %s\n",
+                    strerror(-ret));
+            break;
+        }
+
+        if (ret == 0)
+            continue;
+
+        /*
+         * Process every event returned by the GPIO abstraction.
+         * The meaning of each line index is defined here, not in gpio_events.c.
+         */
+        for (int i = 0; i < ret; ++i) {
+            const gpio_event_t *event = &event_buffer[i];
+
+            if (event->line_index == 0U) {
+                max30100_data_t data;
+                memset(&data, 0, sizeof(data));
+
+                int sensor_ret = max30100_read_fifo(&max, &data);
+
+                if (sensor_ret < 0) {
+                    fprintf(stderr, "MAX30100 FIFO read failed: %s\n",
+                            strerror(-sensor_ret));
+                } else {
+                    signal_processing_process_ppg(&data);
+                }
+            } else if (event->line_index == 1U) {
+                ecg_sample_t sample;
+
+                int sensor_ret =
+                    ads1115_ecg_read_conversion(&ads, &sample);
+
+                if (sensor_ret < 0) {
+                    fprintf(stderr, "ADS1115 read failed: %s\n",
+                            strerror(-sensor_ret));
+                } else {
+                    signal_processing_process_ecg(&sample);
+                }
+            }
         }
     }
 

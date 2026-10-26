@@ -1,68 +1,108 @@
+
+#define _POSIX_C_SOURCE 200809L
+
 #include "gpio_events.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <string.h>
-#include <unistd.h>
 
-static int request_falling_edge(struct gpiod_chip *chip, unsigned int offset,
-                                const char *consumer,
-                                struct gpiod_line_request **out)
+static int request_falling_edge(
+    struct gpiod_chip *chip,
+    unsigned int offset,
+    const char *consumer,
+    struct gpiod_line_request **out)
 {
-    struct gpiod_line_settings *settings = gpiod_line_settings_new();
-    struct gpiod_line_config *line_config = gpiod_line_config_new();
-    struct gpiod_request_config *req_config = gpiod_request_config_new();
+    struct gpiod_line_settings *settings = NULL;
+    struct gpiod_line_config *line_config = NULL;
+    struct gpiod_request_config *req_config = NULL;
+    int ret = 0;
+
+    settings = gpiod_line_settings_new();
+    line_config = gpiod_line_config_new();
+    req_config = gpiod_request_config_new();
+
     if (!settings || !line_config || !req_config) {
-        gpiod_line_settings_free(settings);
-        gpiod_line_config_free(line_config);
-        gpiod_request_config_free(req_config);
-        return -ENOMEM;
+        ret = -ENOMEM;
+        goto cleanup;
     }
 
-    int ret = gpiod_line_settings_set_direction(settings, GPIOD_LINE_DIRECTION_INPUT);
-    if (ret == 0) ret = gpiod_line_settings_set_edge_detection(settings, GPIOD_LINE_EDGE_FALLING);
-    /* Leave bias as-is: the board/module should provide the appropriate electrical pull-up. */
-    if (ret == 0) ret = gpiod_line_config_add_line_settings(line_config, &offset, 1, settings);
-    if (ret == 0) {
-        gpiod_request_config_set_consumer(req_config, consumer);
-        *out = gpiod_chip_request_lines(chip, req_config, line_config);
-        if (!*out) ret = -errno;
-    }
+    ret = gpiod_line_settings_set_direction(
+        settings, GPIOD_LINE_DIRECTION_INPUT);
+    if (ret < 0)
+        goto cleanup;
 
+    ret = gpiod_line_settings_set_edge_detection(
+        settings, GPIOD_LINE_EDGE_FALLING);
+    if (ret < 0)
+        goto cleanup;
+
+    ret = gpiod_line_config_add_line_settings(
+        line_config, &offset, 1, settings);
+    if (ret < 0)
+        goto cleanup;
+
+    gpiod_request_config_set_consumer(req_config, consumer);
+
+    *out = gpiod_chip_request_lines(
+        chip, req_config, line_config);
+
+    if (!*out)
+        ret = -errno;
+
+cleanup:
     gpiod_line_settings_free(settings);
     gpiod_line_config_free(line_config);
     gpiod_request_config_free(req_config);
+
     return ret;
 }
 
-int gpio_events_init(gpio_events_t *events, const char *chip_path,
-                     unsigned int max_line_offset, unsigned int ads_line_offset)
+int gpio_events_init(
+    gpio_events_t *events,
+    const char *chip_path,
+    const unsigned int *line_offsets,
+    size_t line_count,
+    const char *consumer)
 {
-    if (!events || !chip_path) return -EINVAL;
+    int ret;
+
+    if (!events || !chip_path || !line_offsets || !consumer ||
+        line_count == 0 || line_count > GPIO_EVENTS_MAX_LINES)
+        return -EINVAL;
+
     memset(events, 0, sizeof(*events));
-    events->max_event_fd = -1;
-    events->ads_event_fd = -1;
-    events->prefer_ads_next = 0;
+
+    for (size_t i = 0; i < GPIO_EVENTS_MAX_LINES; ++i)
+        events->poll_fds[i].fd = -1;
 
     events->chip = gpiod_chip_open(chip_path);
-    if (!events->chip) return -errno;
+    if (!events->chip)
+        return -errno;
 
-    int ret = request_falling_edge(events->chip, max_line_offset,
-                                   "max30100-int", &events->max_request);
-    if (ret < 0) goto fail;
+    for (size_t i = 0; i < line_count; ++i) {
+        events->line_offsets[i] = line_offsets[i];
 
-    ret = request_falling_edge(events->chip, ads_line_offset,
-                               "ads1115-rdy", &events->ads_request);
-    if (ret < 0) goto fail;
+        ret = request_falling_edge(
+            events->chip,
+            line_offsets[i],
+            consumer,
+            &events->requests[i]);
 
-    events->max_event_fd = gpiod_line_request_get_fd(events->max_request);
-    events->ads_event_fd = gpiod_line_request_get_fd(events->ads_request);
-    if (events->max_event_fd < 0 || events->ads_event_fd < 0) {
-        ret = -errno;
-        goto fail;
+        if (ret < 0)
+            goto fail;
+
+        int fd = gpiod_line_request_get_fd(events->requests[i]);
+        if (fd < 0) {
+            ret = -errno;
+            goto fail;
+        }
+
+        events->poll_fds[i].fd = fd;
+        events->poll_fds[i].events = POLLIN;
     }
 
-    events->poll_fds[0] = (struct pollfd){ .fd = events->max_event_fd, .events = POLLIN };
-    events->poll_fds[1] = (struct pollfd){ .fd = events->ads_event_fd, .events = POLLIN };
+    events->line_count = line_count;
     return 0;
 
 fail:
@@ -70,91 +110,111 @@ fail:
     return ret;
 }
 
-
-int gpio_events_wait(gpio_events_t *events, int timeout_ms,
-                     enum gpio_sensor_event *which)
+int gpio_events_wait(
+    gpio_events_t *events,
+    int timeout_ms,
+    gpio_event_t *event_buffer,
+    size_t buffer_capacity)
 {
-    if (!events || !which)
+    if (!events || !events->chip ||
+        !event_buffer || buffer_capacity == 0 ||
+        events->line_count == 0)
         return -EINVAL;
 
-    *which = GPIO_SENSOR_NONE;
+    int ret = poll(events->poll_fds,
+                   (nfds_t)events->line_count,
+                   timeout_ms);
 
-    int ret = poll(events->poll_fds, 2, timeout_ms);
-
-    if (ret < 0) {
-        if (errno == EINTR)
-            return -EINTR;
+    if (ret < 0)
         return -errno;
-    }
 
     if (ret == 0)
         return 0;
 
-    short max_events = events->poll_fds[0].revents;
-    short ads_events = events->poll_fds[1].revents;
-
-    if ((max_events | ads_events) & (POLLERR | POLLHUP | POLLNVAL))
-        return -EIO;
-
-    int max_ready = (max_events & POLLIN) != 0;
-    int ads_ready = (ads_events & POLLIN) != 0;
-
-    if (!max_ready && !ads_ready)
-        return 0;
+    size_t total_events = 0;
 
     /*
-     * If both are ready, alternate the selected sensor.
-     * Only consume the selected request's event queue.
+     * Visit every ready line. Do not assume a particular sensor
+     * or give any line priority.
      */
-    int select_ads;
+    for (size_t i = 0;
+         i < events->line_count && total_events < buffer_capacity;
+         ++i) {
 
-    if (max_ready && ads_ready) {
-        select_ads = events->prefer_ads_next;
-        events->prefer_ads_next = !events->prefer_ads_next;
-    } else {
-        select_ads = ads_ready;
+        short revents = events->poll_fds[i].revents;
+
+        if (revents & (POLLERR | POLLHUP | POLLNVAL))
+            return -EIO;
+
+        if (!(revents & POLLIN))
+            continue;
+
+        size_t remaining = buffer_capacity - total_events;
+
+        /*
+         * Each request has its own edge-event queue. Read only as
+         * many events as the caller's remaining buffer can hold.
+         */
+        size_t read_capacity = remaining;
+        if (read_capacity > (size_t)INT_MAX)
+            read_capacity = (size_t)INT_MAX;
+
+        struct gpiod_edge_event_buffer *buf =
+            gpiod_edge_event_buffer_new(read_capacity);
+
+        if (!buf)
+            return total_events > 0
+                ? (int)total_events : -ENOMEM;
+
+        int n = gpiod_line_request_read_edge_events(
+            events->requests[i], buf, read_capacity);
+
+        if (n < 0) {
+            int err = errno;
+            gpiod_edge_event_buffer_free(buf);
+            return total_events > 0
+                ? (int)total_events : -err;
+        }
+
+        for (int j = 0; j < n; ++j) {
+            struct gpiod_edge_event *edge =
+                gpiod_edge_event_buffer_get_event(buf, (unsigned long)j);
+
+            if (!edge)
+                continue;
+
+            event_buffer[total_events].line_index = i;
+            event_buffer[total_events].line_offset =
+                gpiod_edge_event_get_line_offset(edge);
+            event_buffer[total_events].event_type =
+                gpiod_edge_event_get_event_type(edge);
+            event_buffer[total_events].timestamp_ns =
+                gpiod_edge_event_get_timestamp_ns(edge);
+
+            ++total_events;
+        }
+
+        gpiod_edge_event_buffer_free(buf);
     }
 
-    struct gpiod_line_request *request;
-    enum gpio_sensor_event selected_event;
-
-    if (select_ads) {
-        request = events->ads_request;
-        selected_event = GPIO_SENSOR_ADS1115;
-    } else {
-        request = events->max_request;
-        selected_event = GPIO_SENSOR_MAX30100;
-    }
-
-    struct gpiod_edge_event_buffer *buf =
-        gpiod_edge_event_buffer_new(4);
-
-    if (!buf)
-        return -ENOMEM;
-
-    int n = gpiod_line_request_read_edge_events(
-        request, buf, 4);
-
-    gpiod_edge_event_buffer_free(buf);
-
-    if (n < 0)
-        return -errno;
-
-    if (n == 0)
-        return 0;
-
-    *which = selected_event;
-    return 1;
+    return (int)total_events;
 }
-
 
 void gpio_events_close(gpio_events_t *events)
 {
-    if (!events) return;
-    if (events->max_request) gpiod_line_request_release(events->max_request);
-    if (events->ads_request) gpiod_line_request_release(events->ads_request);
-    if (events->chip) gpiod_chip_close(events->chip);
+    if (!events)
+        return;
+
+    for (size_t i = 0; i < GPIO_EVENTS_MAX_LINES; ++i) {
+        if (events->requests[i])
+            gpiod_line_request_release(events->requests[i]);
+    }
+
+    if (events->chip)
+        gpiod_chip_close(events->chip);
+
     memset(events, 0, sizeof(*events));
-    events->max_event_fd = -1;
-    events->ads_event_fd = -1;
+
+    for (size_t i = 0; i < GPIO_EVENTS_MAX_LINES; ++i)
+        events->poll_fds[i].fd = -1;
 }

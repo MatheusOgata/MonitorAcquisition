@@ -1,29 +1,57 @@
+
 #ifndef GPIO_EVENTS_H
 #define GPIO_EVENTS_H
 
-#include <poll.h>
 #include <gpiod.h>
+#include <poll.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#define GPIO_EVENTS_MAX_LINES 8U
+
+typedef struct {
+    size_t line_index;
+    unsigned int line_offset;
+    enum gpiod_edge_event_type event_type;
+    uint64_t timestamp_ns;
+} gpio_event_t;
 
 typedef struct {
     struct gpiod_chip *chip;
-    struct gpiod_line_request *max_request;
-    struct gpiod_line_request *ads_request;
-    int max_event_fd;
-    int ads_event_fd;
-    int prefer_ads_next;
-    struct pollfd poll_fds[2];
+
+    struct gpiod_line_request *requests[GPIO_EVENTS_MAX_LINES];
+    struct pollfd poll_fds[GPIO_EVENTS_MAX_LINES];
+
+    unsigned int line_offsets[GPIO_EVENTS_MAX_LINES];
+    size_t line_count;
 } gpio_events_t;
 
-enum gpio_sensor_event {
-    GPIO_SENSOR_NONE = 0,
-    GPIO_SENSOR_MAX30100,
-    GPIO_SENSOR_ADS1115
-};
+/*
+ * Requests falling-edge detection on each configured GPIO line.
+ *
+ * Returns 0 on success or a negative errno value on failure.
+ */
+int gpio_events_init(
+    gpio_events_t *events,
+    const char *chip_path,
+    const unsigned int *line_offsets,
+    size_t line_count,
+    const char *consumer);
 
-int gpio_events_init(gpio_events_t *events, const char *chip_path,
-                     unsigned int max_line_offset, unsigned int ads_line_offset);
-int gpio_events_wait(gpio_events_t *events, int timeout_ms,
-                     enum gpio_sensor_event *which);
+/*
+ * Waits for GPIO events and fills the caller-provided buffer.
+ *
+ * Returns:
+ *   > 0 : number of events written to the buffer
+ *     0 : timeout
+ *   < 0 : negative errno value
+ */
+int gpio_events_wait(
+    gpio_events_t *events,
+    int timeout_ms,
+    gpio_event_t *event_buffer,
+    size_t buffer_capacity);
+
 void gpio_events_close(gpio_events_t *events);
 
 #endif
