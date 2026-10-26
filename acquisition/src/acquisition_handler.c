@@ -16,7 +16,7 @@ static void stop_handler(int signo) { (void)signo; g_running = 0; }
 int acquisition_handler_run(void)
 {
     int ret = 0;
-    i2c_bus_t bus = { .fd = -1, .address = -1, .device_path = NULL };
+    i2c_bus_t bus = { .fd = -1, .device_path = NULL };
     gpio_events_t gpio = {0};
     max30100_t max = {0};
     ads1115_ecg_t ads = {0};
@@ -44,8 +44,8 @@ int acquisition_handler_run(void)
     if (ret < 0) { fprintf(stderr, "ADS1115 init not implemented/failed: %s\n", strerror(-ret)); goto cleanup; }
     ads_initialized = 1;
 
-    ret = max30100_start(&max);
-    if (ret < 0) { fprintf(stderr, "MAX30100 start failed: %s\n", strerror(-ret)); goto cleanup; }
+    // ret = max30100_start(&max);
+    // if (ret < 0) { fprintf(stderr, "MAX30100 start failed: %s\n", strerror(-ret)); goto cleanup; }
     ret = ads1115_ecg_start(&ads);
     if (ret < 0) { fprintf(stderr, "ADS1115 start failed: %s\n", strerror(-ret)); goto cleanup; }
 

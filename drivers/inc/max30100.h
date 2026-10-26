@@ -22,6 +22,7 @@ typedef struct {
 
 typedef struct {
     i2c_bus_t *bus;
+    uint8_t address;
     int started;
 } max30100_t;
 
