@@ -167,8 +167,8 @@ int ads1115_ecg_read_conversion(
         return ret;
 
     /* Conversion result is a signed 16-bit two's-complement value. */
-    sample->raw = (int16_t)(raw*0.001);
-    sample->voltage_v = (float)sample->raw * adc->lsb_volts *0.2;
+    sample->raw = (int16_t)raw;
+    sample->voltage_v = (float)sample->raw * adc->lsb_volts;
     sample->timestamp_ns = ads1115_timestamp_ns();
 
     return 0;

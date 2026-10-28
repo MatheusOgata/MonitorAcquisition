@@ -19,6 +19,31 @@
 #define PPG_MIN_SPO2_PERCENT           70.0f
 #define PPG_MAX_SPO2_PERCENT           100.0f
 
+/*
+ * Single-pole low-pass filter applied to every raw IR/RED sample before
+ * it is stored and before it is sent to the UI. alpha = 0.35 at 50 SPS
+ * gives a cutoff of roughly 3.4 Hz (alpha = 1 - exp(-2*pi*fc/fs)), which
+ * removes sensor/motion high-frequency noise while still passing the
+ * pulse waveform and its low-order harmonics. This both cleans up the
+ * displayed PPG trace and makes peak detection far less noise-sensitive.
+ */
+#define PPG_FILTER_ALPHA               0.35
+
+/*
+ * The raw per-window HR/SpO2 estimate is noisy because each 4 s window
+ * is evaluated independently. Smooth the reported values with an
+ * exponential moving average, rate-limit how much they can move per
+ * update, and briefly hold the last good value across a short gap in
+ * valid detections instead of flickering to "--".
+ */
+#define PPG_HR_EMA_ALPHA               0.25
+#define PPG_HR_MAX_STEP_BPM            4.0
+#define PPG_HR_HOLD_STREAK_LIMIT       6U   /* ~2 s of missing peaks before reporting invalid */
+
+#define PPG_SPO2_EMA_ALPHA             0.20
+#define PPG_SPO2_MAX_STEP_PERCENT      1.0
+#define PPG_SPO2_HOLD_STREAK_LIMIT     6U
+
 
 /*
  * Processamento experimental de PPG.
@@ -40,9 +65,100 @@ typedef struct {
     uint16_t red_buffer[PPG_WINDOW_SIZE];
     size_t write_index;
     size_t sample_count;
+
+    /* Low-pass filter state (see PPG_FILTER_ALPHA above). */
+    double ir_filt;
+    double red_filt;
+    int filter_initialized;
+
+    /* Output smoothing/hold-over state for the reported HR. */
+    double heart_rate_ema;
+    int heart_rate_ema_initialized;
+    unsigned int heart_rate_invalid_streak;
+
+    /* Output smoothing/hold-over state for the reported SpO2. */
+    double spo2_ema;
+    int spo2_ema_initialized;
+    unsigned int spo2_invalid_streak;
 } signal_processing_state_t;
 
 static signal_processing_state_t state;
+
+/*
+ * Smooth, rate-limit and hold-over the reported heart rate so a single
+ * noisy 4 s window cannot make the on-screen value jump or flicker to
+ * "--". `instant_valid` reflects what the current window alone detected.
+ */
+static void signal_processing_update_heart_rate(int instant_bpm, int instant_valid)
+{
+    if (instant_valid) {
+        double candidate = (double)instant_bpm;
+
+        if (state.heart_rate_ema_initialized) {
+            double lo = state.heart_rate_ema - PPG_HR_MAX_STEP_BPM;
+            double hi = state.heart_rate_ema + PPG_HR_MAX_STEP_BPM;
+            if (candidate < lo) candidate = lo;
+            if (candidate > hi) candidate = hi;
+            state.heart_rate_ema += PPG_HR_EMA_ALPHA * (candidate - state.heart_rate_ema);
+        } else {
+            state.heart_rate_ema = candidate;
+            state.heart_rate_ema_initialized = 1;
+        }
+
+        state.heart_rate_invalid_streak = 0;
+        state.heart_rate_bpm = (int)(state.heart_rate_ema + 0.5);
+        state.heart_rate_valid = 1;
+        return;
+    }
+
+    if (state.heart_rate_ema_initialized &&
+        state.heart_rate_invalid_streak < PPG_HR_HOLD_STREAK_LIMIT) {
+        ++state.heart_rate_invalid_streak;
+        state.heart_rate_bpm = (int)(state.heart_rate_ema + 0.5);
+        state.heart_rate_valid = 1;
+        return;
+    }
+
+    state.heart_rate_ema_initialized = 0;
+    state.heart_rate_invalid_streak = 0;
+    state.heart_rate_valid = 0;
+}
+
+/* Same smoothing/hold-over strategy as above, applied to SpO2. */
+static void signal_processing_update_spo2(double instant_spo2, int instant_valid)
+{
+    if (instant_valid) {
+        double candidate = instant_spo2;
+
+        if (state.spo2_ema_initialized) {
+            double lo = state.spo2_ema - PPG_SPO2_MAX_STEP_PERCENT;
+            double hi = state.spo2_ema + PPG_SPO2_MAX_STEP_PERCENT;
+            if (candidate < lo) candidate = lo;
+            if (candidate > hi) candidate = hi;
+            state.spo2_ema += PPG_SPO2_EMA_ALPHA * (candidate - state.spo2_ema);
+        } else {
+            state.spo2_ema = candidate;
+            state.spo2_ema_initialized = 1;
+        }
+
+        state.spo2_invalid_streak = 0;
+        state.spo2_percent = (float)state.spo2_ema;
+        state.spo2_valid = 1;
+        return;
+    }
+
+    if (state.spo2_ema_initialized &&
+        state.spo2_invalid_streak < PPG_SPO2_HOLD_STREAK_LIMIT) {
+        ++state.spo2_invalid_streak;
+        state.spo2_percent = (float)state.spo2_ema;
+        state.spo2_valid = 1;
+        return;
+    }
+
+    state.spo2_ema_initialized = 0;
+    state.spo2_invalid_streak = 0;
+    state.spo2_valid = 0;
+}
 
 static void signal_processing_calculate_ppg(void)
 {
@@ -83,8 +199,8 @@ static void signal_processing_calculate_ppg(void)
 
     if (ir_mean < PPG_MIN_DC_LEVEL ||
         red_mean < PPG_MIN_DC_LEVEL) {
-        state.heart_rate_valid = 0;
-        state.spo2_valid = 0;
+        signal_processing_update_heart_rate(0, 0);
+        signal_processing_update_spo2(0.0, 0);
         return;
     }
 
@@ -102,6 +218,10 @@ static void signal_processing_calculate_ppg(void)
             sqrt(ir_ac_squared_sum / (double)PPG_WINDOW_SIZE);
         double red_ac_rms =
             sqrt(red_ac_squared_sum / (double)PPG_WINDOW_SIZE);
+        int instant_hr_valid = 0;
+        int instant_bpm = 0;
+        int instant_spo2_valid = 0;
+        double instant_spo2 = 0.0;
 
         /* Estimativa da frequência cardíaca por máximos locais no IR. */
         if ((ir_max - ir_min) >= PPG_MIN_AC_AMPLITUDE) {
@@ -153,19 +273,15 @@ static void signal_processing_calculate_ppg(void)
                     double mean_interval =
                         interval_sum / (double)interval_count;
 
-                    state.heart_rate_bpm =
+                    instant_bpm =
                         (int)(60.0 * (double)PPG_SAMPLE_RATE_HZ /
                               mean_interval + 0.5);
-                    state.heart_rate_valid = 1;
-                } else {
-                    state.heart_rate_valid = 0;
+                    instant_hr_valid = 1;
                 }
-            } else {
-                state.heart_rate_valid = 0;
             }
-        } else {
-            state.heart_rate_valid = 0;
         }
+
+        signal_processing_update_heart_rate(instant_bpm, instant_hr_valid);
 
         /*
          * R = (RED_AC / RED_DC) / (IR_AC / IR_DC)
@@ -181,14 +297,12 @@ static void signal_processing_calculate_ppg(void)
 
             if (spo2 >= PPG_MIN_SPO2_PERCENT &&
                 spo2 <= PPG_MAX_SPO2_PERCENT) {
-                state.spo2_percent = (float)spo2;
-                state.spo2_valid = 1;
-            } else {
-                state.spo2_valid = 0;
+                instant_spo2 = spo2;
+                instant_spo2_valid = 1;
             }
-        } else {
-            state.spo2_valid = 0;
         }
+
+        signal_processing_update_spo2(instant_spo2, instant_spo2_valid);
     }
 }
 
@@ -207,11 +321,29 @@ void signal_processing_process_ppg(const max30100_data_t *data,
         if (count > SIGNAL_PROCESSING_PPG_BUFFER_SIZE)
             count = SIGNAL_PROCESSING_PPG_BUFFER_SIZE;
         for (size_t i = 0; i < count; ++i) {
-            state.ir_buffer[state.write_index] = data->samples[i].ir;
-            state.red_buffer[state.write_index] = data->samples[i].red;
+            const double ir_raw = (double)data->samples[i].ir;
+            const double red_raw = (double)data->samples[i].red;
+
+            if (!state.filter_initialized) {
+                state.ir_filt = ir_raw;
+                state.red_filt = red_raw;
+                state.filter_initialized = 1;
+            } else {
+                state.ir_filt += PPG_FILTER_ALPHA * (ir_raw - state.ir_filt);
+                state.red_filt += PPG_FILTER_ALPHA * (red_raw - state.red_filt);
+            }
+
+            const uint16_t ir_filtered = (uint16_t)(state.ir_filt + 0.5);
+            const uint16_t red_filtered = (uint16_t)(state.red_filt + 0.5);
+
+            state.ir_buffer[state.write_index] = ir_filtered;
+            state.red_buffer[state.write_index] = red_filtered;
             state.write_index = (state.write_index + 1U) % PPG_WINDOW_SIZE;
             if (state.sample_count < PPG_WINDOW_SIZE) ++state.sample_count;
-            result->samples[i] = data->samples[i];
+
+            /* Send the filtered sample to the UI for a cleaner waveform. */
+            result->samples[i].ir = ir_filtered;
+            result->samples[i].red = red_filtered;
         }
         result->sample_count = count;
     }
