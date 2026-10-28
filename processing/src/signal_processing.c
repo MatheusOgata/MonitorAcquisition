@@ -3,10 +3,8 @@
 #include "signal_processing.h"
 
 #include <math.h>
-#include <stdio.h>
 #include <stdint.h>
 #include <string.h>
-#include <time.h>
 
 /* Deve corresponder ao MAX30100_SPO2_CONFIG_VALUE = 0x02 (50 SPS). */
 #define PPG_SAMPLE_RATE_HZ             50U
@@ -21,7 +19,6 @@
 #define PPG_MIN_SPO2_PERCENT           70.0f
 #define PPG_MAX_SPO2_PERCENT           100.0f
 
-#define SIGNAL_PROCESSING_PRINT_INTERVAL_NS (2ULL * 1000000000ULL)
 
 /*
  * Processamento experimental de PPG.
@@ -38,10 +35,6 @@ typedef struct {
     float spo2_percent;
     int spo2_valid;
 
-    ecg_sample_t latest_ecg;
-    int ecg_valid;
-
-    uint64_t last_print_ns;
 
     uint16_t ir_buffer[PPG_WINDOW_SIZE];
     uint16_t red_buffer[PPG_WINDOW_SIZE];
@@ -50,61 +43,6 @@ typedef struct {
 } signal_processing_state_t;
 
 static signal_processing_state_t state;
-
-static uint64_t signal_processing_get_time_ns(void)
-{
-    struct timespec ts;
-
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
-        return 0;
-
-    return ((uint64_t)ts.tv_sec * 1000000000ULL) +
-           (uint64_t)ts.tv_nsec;
-}
-
-static void signal_processing_print_status(void)
-{
-    uint64_t now = signal_processing_get_time_ns();
-
-    if (now == 0)
-        return;
-
-    if (state.last_print_ns == 0) {
-        state.last_print_ns = now;
-        return;
-    }
-
-    if ((now - state.last_print_ns) <
-        SIGNAL_PROCESSING_PRINT_INTERVAL_NS)
-        return;
-
-    state.last_print_ns = now;
-
-    printf("\n========== Monitor ==========\n");
-
-    if (state.heart_rate_valid)
-        printf("Frequencia  : %d bpm (estimativa)\n",
-               state.heart_rate_bpm);
-    else
-        printf("Frequencia  : N/A\n");
-
-    if (state.spo2_valid)
-        printf("SpO2        : %.1f %% (estimativa)\n",
-               state.spo2_percent);
-    else
-        printf("SpO2        : N/A\n");
-
-    if (state.ecg_valid) {
-        printf("ECG         : raw=%d, tensao=%.6f V\n",
-               state.latest_ecg.raw,
-               state.latest_ecg.voltage_v);
-    } else {
-        printf("ECG         : N/A\n");
-    }
-
-    printf("=============================\n");
-    fflush(stdout);
-}
 
 static void signal_processing_calculate_ppg(void)
 {
@@ -259,35 +197,43 @@ void signal_processing_init(void)
     memset(&state, 0, sizeof(state));
 }
 
-void signal_processing_process_ppg(const max30100_data_t *data)
+void signal_processing_process_ppg(const max30100_data_t *data,
+                                   signal_processing_ppg_result_t *result)
 {
-    if (data == NULL)
-        return;
-
-    for (size_t i = 0; i < data->sample_count; ++i) {
-        state.ir_buffer[state.write_index] = data->samples[i].ir;
-        state.red_buffer[state.write_index] = data->samples[i].red;
-
-        state.write_index =
-            (state.write_index + 1U) % PPG_WINDOW_SIZE;
-
-        if (state.sample_count < PPG_WINDOW_SIZE)
-            ++state.sample_count;
+    if (!result) return;
+    memset(result, 0, sizeof(*result));
+    if (data) {
+        size_t count = data->sample_count;
+        if (count > SIGNAL_PROCESSING_PPG_BUFFER_SIZE)
+            count = SIGNAL_PROCESSING_PPG_BUFFER_SIZE;
+        for (size_t i = 0; i < count; ++i) {
+            state.ir_buffer[state.write_index] = data->samples[i].ir;
+            state.red_buffer[state.write_index] = data->samples[i].red;
+            state.write_index = (state.write_index + 1U) % PPG_WINDOW_SIZE;
+            if (state.sample_count < PPG_WINDOW_SIZE) ++state.sample_count;
+            result->samples[i] = data->samples[i];
+        }
+        result->sample_count = count;
     }
-
     signal_processing_calculate_ppg();
-    signal_processing_print_status();
+    result->heart_rate_bpm = state.heart_rate_bpm;
+    result->heart_rate_valid = state.heart_rate_valid;
+    result->spo2_percent = state.spo2_percent;
+    result->spo2_valid = state.spo2_valid;
 }
 
-void signal_processing_process_ecg(const ecg_sample_t *sample)
+void signal_processing_process_ecg(const ecg_sample_t *sample,
+                                   signal_processing_ecg_result_t *result)
 {
-    if (sample == NULL)
-        return;
-
-    state.latest_ecg = *sample;
-    state.ecg_valid = 1;
-
-    signal_processing_print_status();
+    if (!result) return;
+    memset(result, 0, sizeof(*result));
+    if (sample) {
+        result->samples[0] = *sample;
+        result->sample_count = 1U;
+    }
+    /* HR atualmente é estimada pelo algoritmo PPG; não inferir HR do ECG aqui. */
+    result->heart_rate_bpm = state.heart_rate_bpm;
+    result->heart_rate_valid = state.heart_rate_valid;
 }
 
 void signal_processing_deinit(void)

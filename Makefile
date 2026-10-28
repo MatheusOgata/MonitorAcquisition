@@ -29,11 +29,13 @@ LDLIBS  += -lgpiod -lm
 # Source files
 SRCS := main.c \
         $(ACQUISITION_DIR)/src/acquisition_handler.c \
+        $(ACQUISITION_DIR)/src/monitor_interface.c \
         $(ACQUISITION_DIR)/src/gpio_events.c \
         $(ACQUISITION_DIR)/src/i2c_bus.c \
         $(DRIVERS_DIR)/src/max30100.c \
         $(DRIVERS_DIR)/src/ads1115.c \
         $(PROCESSING_DIR)/src/signal_processing.c
+
 
 # Object files: preserve module directories, but not src/
 OBJS := $(patsubst main.c,$(BUILD_DIR)/main.o,\
