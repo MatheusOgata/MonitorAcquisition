@@ -5,6 +5,7 @@
 #include "ads1115.h"
 #include "signal_processing.h"
 #include "monitor_interface.h"
+#include "ppg_raw_ir_logger.h"
 
 #include <errno.h>
 #include <signal.h>
@@ -49,6 +50,8 @@ int acquisition_handler_run(void)
     monitor_interface_t iface = { .server_fd = -1, .client_fd = -1 };
     int max_initialized = 0, ads_initialized = 0, gpio_initialized = 0;
     int signal_processing_initialized = 0;
+    ppg_raw_ir_logger_t raw_ir_logger = {0};
+    ppg_raw_ir_logger_t filtered_ir_logger = {0};
     gpio_event_t event_buffer[ACQUISITION_EVENT_BUFFER_SIZE];
     monitor_ecg_message_t ecg_message;
     size_t ecg_batch_count = 0U;
@@ -84,6 +87,8 @@ int acquisition_handler_run(void)
 
     signal_processing_init();
     signal_processing_initialized = 1;
+    ppg_raw_ir_logger_init(&raw_ir_logger, "/tmp/ppg_raw_ir_samples.csv");
+    ppg_raw_ir_logger_init(&filtered_ir_logger, "/tmp/ppg_filtered_ir_samples.csv");
     fprintf(stderr, "IPC Unix socket listening at %s\n", MONITOR_SOCKET_PATH);
 
     uint32_t ecgPrintCount = 0;
@@ -112,7 +117,9 @@ int acquisition_handler_run(void)
                     fprintf(stderr, "MAX30100 FIFO read failed: %s\n", strerror(-sensor_ret));
                     continue;
                 }
+                ppg_raw_ir_logger_log(&raw_ir_logger, data.samples, data.sample_count);
                 signal_processing_process_ppg(&data, &result);
+                ppg_raw_ir_logger_log(&filtered_ir_logger, result.samples, result.sample_count);
                 if (result.sample_count > 0U) {
                     monitor_ppg_message_t message;
                     memset(&message, 0, sizeof(message));
@@ -163,6 +170,8 @@ int acquisition_handler_run(void)
     }
 
 cleanup:
+    ppg_raw_ir_logger_deinit(&raw_ir_logger);
+    ppg_raw_ir_logger_deinit(&filtered_ir_logger);
     if (signal_processing_initialized) signal_processing_deinit();
     if (ads_initialized) ads1115_ecg_deinit(&ads);
     if (max_initialized) max30100_deinit(&max);

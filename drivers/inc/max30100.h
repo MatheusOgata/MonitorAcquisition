@@ -27,7 +27,7 @@
  * Can be overridden from the build system, e.g. -DPPG_SAMPLE_RATE_SPS=400.
  */
 #ifndef PPG_SAMPLE_RATE_SPS
-#define PPG_SAMPLE_RATE_SPS 50
+#define PPG_SAMPLE_RATE_SPS 100
 #endif
 
 /*

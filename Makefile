@@ -33,6 +33,7 @@ SRCS := main.c \
         $(ACQUISITION_DIR)/src/gpio_events.c \
         $(ACQUISITION_DIR)/src/i2c_bus.c \
         $(ACQUISITION_DIR)/src/sample_rate_monitor.c \
+        $(ACQUISITION_DIR)/src/ppg_raw_ir_logger.c \
         $(DRIVERS_DIR)/src/max30100.c \
         $(DRIVERS_DIR)/src/ads1115.c \
         $(PROCESSING_DIR)/src/signal_processing.c
