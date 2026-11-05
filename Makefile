@@ -32,6 +32,7 @@ SRCS := main.c \
         $(ACQUISITION_DIR)/src/monitor_interface.c \
         $(ACQUISITION_DIR)/src/gpio_events.c \
         $(ACQUISITION_DIR)/src/i2c_bus.c \
+        $(ACQUISITION_DIR)/src/sample_rate_monitor.c \
         $(DRIVERS_DIR)/src/max30100.c \
         $(DRIVERS_DIR)/src/ads1115.c \
         $(PROCESSING_DIR)/src/signal_processing.c
@@ -57,6 +58,10 @@ all: $(TARGET)
 $(TARGET): $(OBJS)
 	mkdir -p $(RELEASE_DIR)
 	$(SDK_RUN) $${CC} $(LDFLAGS) -o $@ $^ $(LDLIBS)
+	@echo ""
+	@echo -e "\033[1;32m##### Build completed successfully! ##### \033[0m"
+	@echo "Output: $(TARGET)"
+	@echo ""
 
 # Compile main.c
 $(BUILD_DIR)/main.o: main.c

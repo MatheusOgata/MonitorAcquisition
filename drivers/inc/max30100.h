@@ -2,6 +2,7 @@
 #define MAX30100_H
 
 #include "i2c_bus.h"
+#include "instrumentation.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -111,6 +112,15 @@ typedef struct {
 typedef struct {
     max30100_sample_t samples[MAX30100_FIFO_CAPACITY];
     size_t sample_count;
+#if INSTRUMENTATION_ENABLED
+    /*
+     * Value of the FIFO Overflow Counter (OVF_COUNTER) register read
+     * during this call, i.e. how many samples were lost since the
+     * last time the FIFO was fully drained. Only populated when
+     * INSTRUMENTATION_ENABLED is set.
+     */
+    uint8_t fifo_overflow_counter;
+#endif
 } max30100_data_t;
 
 typedef struct {

@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "signal_processing.h"
+#include "sample_rate_monitor.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -99,6 +100,14 @@ typedef struct {
 } signal_processing_state_t;
 
 static signal_processing_state_t state;
+
+/*
+ * Running sample-rate estimators for the PPG (MAX30100) and ECG
+ * (ADS1115) acquisition paths. See sample_rate_monitor.h; these are
+ * no-ops unless INSTRUMENTATION_ENABLED is set.
+ */
+static sample_rate_monitor_t ppg_rate_monitor;
+static sample_rate_monitor_t ecg_rate_monitor;
 
 /*
  * Smooth, rate-limit and hold-over the reported heart rate so a single
@@ -328,6 +337,9 @@ void signal_processing_init(void)
     /* alpha = 1 - exp(-2*pi*fc/fs); see PPG_FILTER_CUTOFF_HZ above. */
     state.filter_alpha =
         1.0 - exp(-2.0 * PPG_PI * PPG_FILTER_CUTOFF_HZ / (double)PPG_SAMPLE_RATE_HZ);
+
+    sample_rate_monitor_start(&ppg_rate_monitor, "PPG");
+    sample_rate_monitor_start(&ecg_rate_monitor, "ECG");
 }
 
 void signal_processing_process_ppg(const max30100_data_t *data,
@@ -371,6 +383,7 @@ void signal_processing_process_ppg(const max30100_data_t *data,
 #endif            
         }
         result->sample_count = count;
+        sample_rate_monitor_feed(&ppg_rate_monitor, count);
     }
     signal_processing_calculate_ppg();
     result->heart_rate_bpm = state.heart_rate_bpm;
@@ -387,6 +400,7 @@ void signal_processing_process_ecg(const ecg_sample_t *sample,
     if (sample) {
         result->samples[0] = *sample;
         result->sample_count = 1U;
+        sample_rate_monitor_feed(&ecg_rate_monitor, 1U);
     }
     /* HR atualmente é estimada pelo algoritmo PPG; não inferir HR do ECG aqui. */
     result->heart_rate_bpm = state.heart_rate_bpm;

@@ -81,7 +81,11 @@ static int max30100_clear_fifo(max30100_t *sensor)
 static int max30100_read_fifo_pointers(
     max30100_t *sensor,
     uint8_t *write_ptr,
-    uint8_t *read_ptr)
+    uint8_t *read_ptr
+#if INSTRUMENTATION_ENABLED
+    , uint8_t *overflow_counter
+#endif
+    )
 {
     int ret;
 
@@ -90,8 +94,17 @@ static int max30100_read_fifo_pointers(
     if (ret < 0)
         return ret;
 
-    return max30100_read_u8(
+    ret = max30100_read_u8(
         sensor, MAX30100_REG_FIFO_RD_PTR, read_ptr);
+    if (ret < 0)
+        return ret;
+
+#if INSTRUMENTATION_ENABLED
+    return max30100_read_u8(
+        sensor, MAX30100_REG_OVF_COUNTER, overflow_counter);
+#else
+    return 0;
+#endif
 }
 
 static size_t max30100_fifo_count(
@@ -140,11 +153,28 @@ static int max30100_drain_fifo(
     uint8_t read_ptr;
     size_t available;
     int ret;
+#if INSTRUMENTATION_ENABLED
+    uint8_t overflow_counter = 0;
 
+    ret = max30100_read_fifo_pointers(
+        sensor, &write_ptr, &read_ptr, &overflow_counter);
+    if (ret < 0)
+        return ret;
+
+    data->fifo_overflow_counter = overflow_counter;
+    if (overflow_counter != 0)
+    {
+        fprintf(stderr,
+                "[MAX30100][INSTRUMENTATION] FIFO overflow detected: "
+                "%u sample(s) lost\n",
+                (unsigned)overflow_counter);
+    }
+#else
     ret = max30100_read_fifo_pointers(
         sensor, &write_ptr, &read_ptr);
     if (ret < 0)
         return ret;
+#endif
 
     available = max30100_fifo_count(write_ptr, read_ptr);
 
