@@ -6,8 +6,13 @@
 #include <stdint.h>
 #include <string.h>
 
-/* Deve corresponder ao MAX30100_SPO2_CONFIG_VALUE = 0x02 (50 SPS). */
-#define PPG_SAMPLE_RATE_HZ             50U
+/*
+ * PPG_SAMPLE_RATE_HZ is defined in max30100.h, derived from
+ * PPG_SAMPLE_RATE_SPS -- the single source of truth for the sample
+ * rate the MAX30100 is configured for (see max30100.h). Every
+ * sample-rate-dependent constant below is expressed in terms of it,
+ * so changing PPG_SAMPLE_RATE_SPS keeps this file correct.
+ */
 #define PPG_WINDOW_SECONDS             4U
 #define PPG_WINDOW_SIZE                (PPG_SAMPLE_RATE_HZ * PPG_WINDOW_SECONDS)
 
@@ -21,13 +26,21 @@
 
 /*
  * Single-pole low-pass filter applied to every raw IR/RED sample before
- * it is stored and before it is sent to the UI. alpha = 0.35 at 50 SPS
- * gives a cutoff of roughly 3.4 Hz (alpha = 1 - exp(-2*pi*fc/fs)), which
- * removes sensor/motion high-frequency noise while still passing the
- * pulse waveform and its low-order harmonics. This both cleans up the
- * displayed PPG trace and makes peak detection far less noise-sensitive.
+ * it is stored and before it is sent to the UI. Rather than a fixed
+ * alpha tuned for one sample rate, a target cutoff frequency is fixed
+ * and alpha is derived from it (alpha = 1 - exp(-2*pi*fc/fs)) so the
+ * filter keeps the same frequency response regardless of
+ * PPG_SAMPLE_RATE_SPS. This removes sensor/motion high-frequency noise
+ * while still passing the pulse waveform and its low-order harmonics,
+ * both cleaning up the displayed PPG trace and making peak detection
+ * far less noise-sensitive. The actual alpha is computed once in
+ * signal_processing_init().
  */
-#define PPG_FILTER_ALPHA               0.35
+#define PPG_FILTER_CUTOFF_HZ           2.0
+
+/* Avoid relying on glibc's M_PI, which is gated behind feature-test
+ * macros that -std=c11 -Wpedantic does not enable. */
+#define PPG_PI                         3.14159265358979323846
 
 /*
  * The raw per-window HR/SpO2 estimate is noisy because each 4 s window
@@ -66,9 +79,12 @@ typedef struct {
     size_t write_index;
     size_t sample_count;
 
-    /* Low-pass filter state (see PPG_FILTER_ALPHA above). */
+    /* Low-pass filter state; alpha is computed once in
+     * signal_processing_init() from PPG_FILTER_CUTOFF_HZ and the
+     * configured PPG_SAMPLE_RATE_HZ. */
     double ir_filt;
     double red_filt;
+    double filter_alpha;
     int filter_initialized;
 
     /* Output smoothing/hold-over state for the reported HR. */
@@ -309,6 +325,9 @@ static void signal_processing_calculate_ppg(void)
 void signal_processing_init(void)
 {
     memset(&state, 0, sizeof(state));
+    /* alpha = 1 - exp(-2*pi*fc/fs); see PPG_FILTER_CUTOFF_HZ above. */
+    state.filter_alpha =
+        1.0 - exp(-2.0 * PPG_PI * PPG_FILTER_CUTOFF_HZ / (double)PPG_SAMPLE_RATE_HZ);
 }
 
 void signal_processing_process_ppg(const max30100_data_t *data,
@@ -329,8 +348,8 @@ void signal_processing_process_ppg(const max30100_data_t *data,
                 state.red_filt = red_raw;
                 state.filter_initialized = 1;
             } else {
-                state.ir_filt += PPG_FILTER_ALPHA * (ir_raw - state.ir_filt);
-                state.red_filt += PPG_FILTER_ALPHA * (red_raw - state.red_filt);
+                state.ir_filt += state.filter_alpha * (ir_raw - state.ir_filt);
+                state.red_filt += state.filter_alpha * (red_raw - state.red_filt);
             }
 
             const uint16_t ir_filtered = (uint16_t)(state.ir_filt + 0.5);
@@ -340,10 +359,16 @@ void signal_processing_process_ppg(const max30100_data_t *data,
             state.red_buffer[state.write_index] = red_filtered;
             state.write_index = (state.write_index + 1U) % PPG_WINDOW_SIZE;
             if (state.sample_count < PPG_WINDOW_SIZE) ++state.sample_count;
-
+// #define FILTER_BYPASS 1
+#ifndef FILTER_BYPASS           
             /* Send the filtered sample to the UI for a cleaner waveform. */
             result->samples[i].ir = ir_filtered;
             result->samples[i].red = red_filtered;
+#else
+            /* Send the raw sample to the UI if filtering is bypassed. */
+            result->samples[i].ir = (uint16_t)ir_raw;
+            result->samples[i].red = (uint16_t)red_raw;
+#endif            
         }
         result->sample_count = count;
     }

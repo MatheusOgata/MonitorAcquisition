@@ -25,12 +25,16 @@
 #define MAX30100_MODE_SPO2            0x03
 #define MAX30100_MODE_RESET           0x40
 
-/* 50 SPS, 800 us pulse width, 15-bit ADC. */
-#define MAX30100_SPO2_CONFIG_VALUE    0x02
+/*
+ * SPO2_CONFIG value (SPO2_HI_RES_EN + SPO2_SR + LED_PW) is derived from
+ * PPG_SAMPLE_RATE_SPS in max30100.h, which is the single source of
+ * truth for the configured PPG sample rate shared with
+ * processing/src/signal_processing.c.
+ */
 #define MAX30100_RESET_POLL_INTERVAL_NS 1000000L
 
 /* RED and IR LED current: 30.6 mA each. */
-#define MAX30100_LED_CONFIG_VALUE     0x99
+#define MAX30100_LED_CONFIG_VALUE     0x33
 
 
 static int max30100_read_u8(
@@ -114,14 +118,16 @@ static int max30100_read_fifo_sample(
         return ret;
 
     /*
-     * FIFO data is left-justified. With 800 us pulse width,
-     * the ADC resolution is 15 bits.
+     * FIFO data is left-justified; MAX30100_FIFO_SAMPLE_SHIFT (derived
+     * from the configured LED_PW/ADC resolution in max30100.h) recovers
+     * the right-justified sample value for whatever PPG_SAMPLE_RATE_SPS
+     * is selected.
      */
     sample->ir = (uint16_t)(
-        (((uint16_t)bytes[0] << 8) | bytes[1]) >> 1);
+        (((uint16_t)bytes[0] << 8) | bytes[1]) >> MAX30100_FIFO_SAMPLE_SHIFT);
 
     sample->red = (uint16_t)(
-        (((uint16_t)bytes[2] << 8) | bytes[3]) >> 1);
+        (((uint16_t)bytes[2] << 8) | bytes[3]) >> MAX30100_FIFO_SAMPLE_SHIFT);
 
     return 0;
 }
