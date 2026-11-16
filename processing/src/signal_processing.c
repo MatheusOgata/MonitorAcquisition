@@ -59,20 +59,41 @@
 #define PPG_SPO2_HOLD_STREAK_LIMIT     6U
 
 /*
- * ECG detector timing uses the measured acquisition rate observed on
- * the target (about 209.7 SPS), not the ADS1115 configured rate.
- * The raw ECG samples sent to the UI are never modified.
+ * ECG R-peak detector (Pan-Tompkins style). It runs on a private copy of
+ * the signal; the raw ECG samples sent to the UI are never modified.
+ *
+ *   raw -> band-pass (HP + 2x LP) -> derivative -> square
+ *       -> moving-window integration -> adaptive threshold
+ *
+ * The integration window merges the Q, R and S slopes of one QRS complex
+ * into a single hump, so a complex cannot be counted twice, and the band-pass
+ * suppresses baseline wander, mains hum and muscle noise. RR intervals are
+ * measured with the sample timestamps (not by counting samples), because
+ * the real acquisition rate is below the ADS1115 configured rate.
+ *
+ * ECG_SAMPLE_RATE_HZ is only used to derive the filter coefficients and
+ * window lengths; it is the measured average rate on the target.
  */
-#define ECG_SAMPLE_RATE_HZ             209.0
-#define ECG_MIN_RR_SAMPLES             63U   /* 210 SPS / 200 BPM */
-#define ECG_MAX_RR_SAMPLES             315U  /* 210 SPS / 40 BPM */
-#define ECG_REFRACTORY_SAMPLES          53U   /* approximately 250 ms */
-#define ECG_BASELINE_WINDOW_SAMPLES     38U   /* approximately 180 ms */
-#define ECG_MIN_PEAK_PROMINENCE         40.0
-#define ECG_THRESHOLD_RATIO             0.30
-#define ECG_PEAK_AMPLITUDE_EMA_ALPHA    0.20
-#define ECG_HR_HOLD_SAMPLES             ((size_t)(ECG_SAMPLE_RATE_HZ * 3.0))
-#define ECG_RR_HISTORY_LENGTH           5U
+#define ECG_SAMPLE_RATE_HZ             250.0
+#define ECG_HP_CUTOFF_HZ               5.0
+#define ECG_LP_CUTOFF_HZ               20.0   /* applied twice (2 poles) */
+#define ECG_MWI_SAMPLES                31U    /* approximately 150 ms */
+#define ECG_LEARN_SAMPLES              ((size_t)(ECG_SAMPLE_RATE_HZ * 2.0))
+#define ECG_MIN_QRS_AMPLITUDE          30.0   /* band-passed ADC counts */
+#define ECG_THRESHOLD_RATIO            0.25
+#define ECG_PEAK_EMA_ALPHA             0.125
+#define ECG_MIN_RR_SECONDS             0.30   /* 200 BPM: refractory period */
+#define ECG_MAX_RR_SECONDS             1.60   /* ~40 BPM */
+#define ECG_T_WAVE_WINDOW_SECONDS      0.36
+#define ECG_T_WAVE_PEAK_RATIO          0.50
+#define ECG_HR_HOLD_SECONDS            3.0
+#define ECG_RR_HISTORY_LENGTH          7U
+#define ECG_RR_MIN_FOR_HR              3U
+#define ECG_RR_OUTLIER_LOW_RATIO       0.65
+#define ECG_RR_OUTLIER_HIGH_RATIO      1.50
+#define ECG_RR_REJECT_LIMIT            3U
+#define ECG_HR_EMA_ALPHA               0.25
+#define ECG_HR_MAX_STEP_BPM            3.0
 
 
 /*
@@ -126,28 +147,45 @@ static sample_rate_monitor_t ppg_rate_monitor;
 static sample_rate_monitor_t ecg_rate_monitor;
 
 typedef struct {
-    /* Detector-only history: raw samples are not altered or replaced. */
+    /* Detector-only filter chain: raw samples are not altered. */
     int detector_initialized;
-    double previous_raw;
-    double previous_previous_raw;
-    double recent_min[ECG_BASELINE_WINDOW_SAMPLES];
-    size_t min_index;
+    double hp_alpha;
+    double lp_alpha;
+    double hp_prev_in;
+    double hp_out;
+    double lp1;
+    double lp2;
+    double bp_hist[ECG_MWI_SAMPLES];   /* band-passed signal history */
+    double sq_hist[ECG_MWI_SAMPLES];   /* squared derivative history */
+    size_t hist_index;
     size_t samples_seen;
-    size_t samples_since_peak;
-    size_t last_peak_sample;
-    int have_peak;
 
-    double peak_prominence_ema;
-    int peak_prominence_initialized;
-    double rr_ema_seconds;
-    int rr_ema_initialized;
-    size_t rr_samples[ECG_RR_HISTORY_LENGTH];
+    /* Integrated signal peak picking (one-sample confirmation delay). */
+    double mwi_prev;
+    double mwi_prev_prev;
+    double prev_time;
+
+    /* Adaptive thresholds. */
+    size_t learn_count;
+    double learn_max;
+    int thresholds_ready;
+    double spki;                       /* running QRS peak level */
+    double npki;                       /* running noise peak level */
+
+    /* Beat / RR tracking (times in seconds). */
+    int have_beat;
+    double last_beat_time;
+    double last_beat_peak;
+    double last_event_time;            /* learning end or last accepted beat */
+    double rr_seconds[ECG_RR_HISTORY_LENGTH];
     size_t rr_write_index;
     size_t rr_count;
+    unsigned int rr_reject_streak;
 
+    double heart_rate_ema;
+    int heart_rate_ema_initialized;
     int heart_rate_bpm;
     int heart_rate_valid;
-    size_t samples_since_valid_peak;
 } ecg_processing_state_t;
 
 static ecg_processing_state_t ecg_state;
@@ -382,6 +420,9 @@ void signal_processing_init(void)
     state.filter_alpha =
         1.0 - exp(-2.0 * PPG_PI * PPG_FILTER_CUTOFF_HZ / (double)PPG_SAMPLE_RATE_HZ);
 
+    ecg_state.hp_alpha = 1.0 / (1.0 + 2.0 * PPG_PI * ECG_HP_CUTOFF_HZ / ECG_SAMPLE_RATE_HZ);
+    ecg_state.lp_alpha = 1.0 - exp(-2.0 * PPG_PI * ECG_LP_CUTOFF_HZ / ECG_SAMPLE_RATE_HZ);
+
     sample_rate_monitor_start(&ppg_rate_monitor, "PPG");
     sample_rate_monitor_start(&ecg_rate_monitor, "ECG");
 }
@@ -436,122 +477,270 @@ void signal_processing_process_ppg(const max30100_data_t *data,
     result->spo2_valid = state.spo2_valid;
 }
 
+/*
+ * Return the median of the populated RR history. The history is deliberately
+ * small and fixed-size, so insertion sorting a local copy is inexpensive and
+ * avoids dynamic allocation.
+ */
+static double ecg_get_median_rr(void)
+{
+    double values[ECG_RR_HISTORY_LENGTH];
+    size_t count = ecg_state.rr_count;
+
+    for (size_t i = 0; i < count; ++i)
+        values[i] = ecg_state.rr_seconds[i];
+
+    for (size_t i = 1; i < count; ++i) {
+        const double value = values[i];
+        size_t j = i;
+
+        while (j > 0U && values[j - 1U] > value) {
+            values[j] = values[j - 1U];
+            --j;
+        }
+        values[j] = value;
+    }
+
+    if (count == 0U)
+        return 0.0;
+
+    if ((count % 2U) != 0U)
+        return values[count / 2U];
+
+    return (values[(count / 2U) - 1U] + values[count / 2U]) * 0.5;
+}
+
+/* Time of a sample in seconds, from its acquisition timestamp when available. */
+static double ecg_sample_time(const ecg_sample_t *sample)
+{
+    if (sample->timestamp_ns != 0U)
+        return (double)sample->timestamp_ns * 1e-9;
+
+    return (double)ecg_state.samples_seen / ECG_SAMPLE_RATE_HZ;
+}
+
+/* Band-passed sample `lag` samples before the most recent one. */
+static double ecg_bp_lag(size_t lag)
+{
+    return ecg_state.bp_hist[(ecg_state.hist_index + ECG_MWI_SAMPLES - 1U - lag) %
+                             ECG_MWI_SAMPLES];
+}
+
+/* Drop the detector's learned thresholds and beat history (filters kept). */
+static void ecg_reset_detector(void)
+{
+    ecg_state.learn_count = 0U;
+    ecg_state.learn_max = 0.0;
+    ecg_state.thresholds_ready = 0;
+    ecg_state.spki = 0.0;
+    ecg_state.npki = 0.0;
+    ecg_state.have_beat = 0;
+    ecg_state.last_beat_peak = 0.0;
+    ecg_state.rr_count = 0U;
+    ecg_state.rr_write_index = 0U;
+    ecg_state.rr_reject_streak = 0U;
+    ecg_state.heart_rate_ema_initialized = 0;
+    ecg_state.heart_rate_valid = 0;
+}
+
+/* The rhythm changed abruptly: forget the RR history, keep the thresholds. */
+static void ecg_restart_rhythm(void)
+{
+    ecg_state.rr_count = 0U;
+    ecg_state.rr_write_index = 0U;
+    ecg_state.rr_reject_streak = 0U;
+    ecg_state.heart_rate_ema_initialized = 0;
+}
+
+static void ecg_update_noise_level(double peak)
+{
+    ecg_state.npki += ECG_PEAK_EMA_ALPHA * (peak - ecg_state.npki);
+}
+
+/* Publish the heart rate from the median RR interval, smoothed and step-limited. */
+static void ecg_publish_heart_rate(void)
+{
+    const double median_rr = ecg_get_median_rr();
+    double target_bpm;
+
+    if (median_rr <= 0.0)
+        return;
+
+    target_bpm = 60.0 / median_rr;
+
+    if (!ecg_state.heart_rate_ema_initialized) {
+        ecg_state.heart_rate_ema = target_bpm;
+        ecg_state.heart_rate_ema_initialized = 1;
+    } else {
+        const double lo = ecg_state.heart_rate_ema - ECG_HR_MAX_STEP_BPM;
+        const double hi = ecg_state.heart_rate_ema + ECG_HR_MAX_STEP_BPM;
+        double candidate = target_bpm;
+
+        if (candidate < lo) candidate = lo;
+        if (candidate > hi) candidate = hi;
+        ecg_state.heart_rate_ema +=
+            ECG_HR_EMA_ALPHA * (candidate - ecg_state.heart_rate_ema);
+    }
+
+    ecg_state.heart_rate_bpm = (int)(ecg_state.heart_rate_ema + 0.5);
+    ecg_state.heart_rate_valid = 1;
+}
+
+/*
+ * Decide whether a peak of the integrated signal is a QRS complex and, if so,
+ * use it to update the RR history and heart rate. `t` is the peak time (s).
+ */
+static void ecg_handle_candidate(double peak, double t)
+{
+    double threshold =
+        ecg_state.npki + ECG_THRESHOLD_RATIO * (ecg_state.spki - ecg_state.npki);
+    double amplitude = 0.0;
+    int have_prior = ecg_state.have_beat;
+    int store_interval = 1;
+    double rr = 0.0;
+
+    /* Peak-to-baseline amplitude of the band-passed signal in the window. */
+    for (size_t i = 0; i < ECG_MWI_SAMPLES; ++i) {
+        const double a = fabs(ecg_state.bp_hist[i]);
+        if (a > amplitude)
+            amplitude = a;
+    }
+
+    /* Search-back: a beat was probably missed, so be more permissive. */
+    if (have_prior && ecg_state.rr_count >= 2U &&
+        (t - ecg_state.last_beat_time) > 1.66 * ecg_get_median_rr())
+        threshold *= 0.5;
+
+    if (peak < threshold || amplitude < ECG_MIN_QRS_AMPLITUDE) {
+        ecg_update_noise_level(peak);
+        return;
+    }
+
+    /* A much weaker hump soon after a beat is a T wave, not a QRS. */
+    if (have_prior &&
+        (t - ecg_state.last_beat_time) < ECG_T_WAVE_WINDOW_SECONDS &&
+        peak < ECG_T_WAVE_PEAK_RATIO * ecg_state.last_beat_peak) {
+        ecg_update_noise_level(peak);
+        return;
+    }
+
+    ecg_state.have_beat = 1;
+
+    if (have_prior) {
+        rr = t - ecg_state.last_beat_time;
+
+        if (rr > ECG_MAX_RR_SECONDS) {
+            /* Long pause: restart the RR history at this beat. */
+            ecg_restart_rhythm();
+            store_interval = 0;
+        } else if (ecg_state.rr_count >= ECG_RR_MIN_FOR_HR) {
+            const double median_rr = ecg_get_median_rr();
+
+            if (rr < median_rr * ECG_RR_OUTLIER_LOW_RATIO ||
+                rr > median_rr * ECG_RR_OUTLIER_HIGH_RATIO) {
+                if (++ecg_state.rr_reject_streak >= ECG_RR_REJECT_LIMIT) {
+                    /* Consistently different: the rhythm really changed. */
+                    ecg_restart_rhythm();
+                    store_interval = 0;
+                } else if (rr > median_rr) {
+                    /* Missed beat: re-anchor on this one, store no interval. */
+                    store_interval = 0;
+                } else {
+                    /* Extra detection: ignore it, keep the previous reference. */
+                    return;
+                }
+            } else {
+                ecg_state.rr_reject_streak = 0U;
+            }
+        }
+    }
+
+    ecg_state.spki += ECG_PEAK_EMA_ALPHA * (peak - ecg_state.spki);
+    ecg_state.last_beat_peak = peak;
+    ecg_state.last_beat_time = t;
+    ecg_state.last_event_time = t;
+
+    if (have_prior && store_interval) {
+        ecg_state.rr_seconds[ecg_state.rr_write_index] = rr;
+        ecg_state.rr_write_index =
+            (ecg_state.rr_write_index + 1U) % ECG_RR_HISTORY_LENGTH;
+        if (ecg_state.rr_count < ECG_RR_HISTORY_LENGTH)
+            ++ecg_state.rr_count;
+
+        /* Require several consecutive RR intervals before publishing a BPM. */
+        if (ecg_state.rr_count >= ECG_RR_MIN_FOR_HR)
+            ecg_publish_heart_rate();
+    }
+}
+
 static void signal_processing_process_ecg_sample(const ecg_sample_t *sample)
 {
-    /*
-     * Peak detector operating on the original ADC values.
-     * No baseline subtraction, filtering, scaling or modification is
-     * applied to sample->raw or to result->samples.
-     *
-     * A candidate positive R peak is accepted when it is a local maximum
-     * and its prominence above the minimum observed in the preceding
-     * ~180 ms exceeds an adaptive threshold. The recent minimum is used
-     * only as a reference for detection; it is never written to the ECG
-     * stream or displayed waveform.
-     */
+    ecg_processing_state_t *s = &ecg_state;
     const double raw = (double)sample->raw;
-    double recent_min = raw;
-    double prominence;
-    double threshold;
+    const double now = ecg_sample_time(sample);
+    double bp;
+    double deriv;
+    double sq_sum = 0.0;
+    double mwi;
 
-    if (!ecg_state.detector_initialized) {
-        for (size_t i = 0; i < ECG_BASELINE_WINDOW_SAMPLES; ++i)
-            ecg_state.recent_min[i] = raw;
-        ecg_state.previous_raw = raw;
-        ecg_state.previous_previous_raw = raw;
-        ecg_state.detector_initialized = 1;
+    if (!s->detector_initialized) {
+        s->hp_prev_in = raw;      /* avoid a start-up step in the high-pass */
+        s->prev_time = now;
+        s->detector_initialized = 1;
     }
 
-    ecg_state.recent_min[ecg_state.min_index] = raw;
-    ecg_state.min_index = (ecg_state.min_index + 1U) % ECG_BASELINE_WINDOW_SAMPLES;
+    ++s->samples_seen;
 
-    for (size_t i = 0; i < ECG_BASELINE_WINDOW_SAMPLES; ++i) {
-        if (ecg_state.recent_min[i] < recent_min)
-            recent_min = ecg_state.recent_min[i];
-    }
+    /* Band-pass: one-pole high-pass followed by two one-pole low-passes. */
+    s->hp_out = s->hp_alpha * (s->hp_out + raw - s->hp_prev_in);
+    s->hp_prev_in = raw;
+    s->lp1 += s->lp_alpha * (s->hp_out - s->lp1);
+    s->lp2 += s->lp_alpha * (s->lp1 - s->lp2);
+    bp = s->lp2;
 
-    ++ecg_state.samples_seen;
-    ++ecg_state.samples_since_valid_peak;
-    ++ecg_state.samples_since_peak;
+    s->bp_hist[s->hist_index] = bp;
+    s->hist_index = (s->hist_index + 1U) % ECG_MWI_SAMPLES;
 
-    /* Confirm previous sample as a local maximum (one-sample delay). */
-    if (ecg_state.samples_seen >= 3U &&
-        ecg_state.previous_raw >= ecg_state.previous_previous_raw &&
-        ecg_state.previous_raw > raw &&
-        ecg_state.samples_since_peak >= ECG_REFRACTORY_SAMPLES) {
+    /* Five-point derivative (Pan-Tompkins), squared, then moving average. */
+    deriv = 2.0 * ecg_bp_lag(0U) + ecg_bp_lag(1U) -
+            ecg_bp_lag(3U) - 2.0 * ecg_bp_lag(4U);
+    s->sq_hist[(s->hist_index + ECG_MWI_SAMPLES - 1U) % ECG_MWI_SAMPLES] =
+        deriv * deriv;
 
-        /* The current rolling minimum is a local reference, not DC removal. */
-        prominence = ecg_state.previous_raw - recent_min;
-        threshold = ECG_MIN_PEAK_PROMINENCE;
-        if (ecg_state.peak_prominence_initialized) {
-            const double adaptive =
-                ecg_state.peak_prominence_ema * ECG_THRESHOLD_RATIO;
-            if (adaptive > threshold)
-                threshold = adaptive;
+    for (size_t i = 0; i < ECG_MWI_SAMPLES; ++i)
+        sq_sum += s->sq_hist[i];
+    mwi = sq_sum / (double)ECG_MWI_SAMPLES;
+
+    if (!s->thresholds_ready) {
+        /* Learning phase: initialise the thresholds from the first seconds. */
+        if (mwi > s->learn_max)
+            s->learn_max = mwi;
+
+        if (++s->learn_count >= ECG_LEARN_SAMPLES) {
+            s->spki = 0.5 * s->learn_max;
+            s->npki = 0.1 * s->learn_max;
+            s->thresholds_ready = 1;
+            s->last_event_time = now;
         }
+    } else {
+        /* Confirm the previous integrated sample as a local maximum. */
+        const int is_peak = s->mwi_prev > s->mwi_prev_prev &&
+                            s->mwi_prev >= mwi;
 
-        if (prominence >= threshold) {
-            const size_t peak_sample = ecg_state.samples_seen - 2U;
+        /* Refractory period: ignore anything closer than the minimum RR. */
+        if (is_peak &&
+            (!s->have_beat ||
+             (s->prev_time - s->last_beat_time) >= ECG_MIN_RR_SECONDS))
+            ecg_handle_candidate(s->mwi_prev, s->prev_time);
 
-            /* Learn typical QRS prominence slowly to tolerate amplitude drift. */
-            if (ecg_state.peak_prominence_initialized) {
-                ecg_state.peak_prominence_ema +=
-                    ECG_PEAK_AMPLITUDE_EMA_ALPHA *
-                    (prominence - ecg_state.peak_prominence_ema);
-            } else {
-                ecg_state.peak_prominence_ema = prominence;
-                ecg_state.peak_prominence_initialized = 1;
-            }
-
-            if (ecg_state.have_peak) {
-                const size_t rr_samples = peak_sample - ecg_state.last_peak_sample;
-
-                if (rr_samples >= ECG_MIN_RR_SAMPLES &&
-                    rr_samples <= ECG_MAX_RR_SAMPLES) {
-                    ecg_state.rr_samples[ecg_state.rr_write_index] = rr_samples;
-                    ecg_state.rr_write_index =
-                        (ecg_state.rr_write_index + 1U) % ECG_RR_HISTORY_LENGTH;
-                    if (ecg_state.rr_count < ECG_RR_HISTORY_LENGTH)
-                        ++ecg_state.rr_count;
-
-                    /* Average the last valid RR intervals for a stable BPM. */
-                    {
-                        double rr_sum = 0.0;
-                        for (size_t i = 0; i < ecg_state.rr_count; ++i)
-                            rr_sum += (double)ecg_state.rr_samples[i];
-
-                        if (ecg_state.rr_count > 0U) {
-                            const double mean_rr_samples =
-                                rr_sum / (double)ecg_state.rr_count;
-                            const double instant_bpm =
-                                60.0 * ECG_SAMPLE_RATE_HZ / mean_rr_samples;
-                            ecg_state.heart_rate_bpm = (int)(instant_bpm + 0.5);
-                            ecg_state.heart_rate_valid = 1;
-                            ecg_state.samples_since_valid_peak = 0U;
-                        }
-                    }
-                } else if (rr_samples > ECG_MAX_RR_SAMPLES) {
-                    /* A long gap: restart RR history with the new beat. */
-                    ecg_state.rr_count = 0U;
-                    ecg_state.rr_write_index = 0U;
-                }
-            }
-
-            ecg_state.last_peak_sample = peak_sample;
-            ecg_state.have_peak = 1;
-            ecg_state.samples_since_peak = 0U;
-        }
+        /* No beat for too long: lose the lock and learn the signal again. */
+        if ((now - s->last_event_time) > ECG_HR_HOLD_SECONDS)
+            ecg_reset_detector();
     }
 
-    if (ecg_state.samples_since_valid_peak > ECG_HR_HOLD_SAMPLES) {
-        ecg_state.heart_rate_valid = 0;
-        ecg_state.have_peak = 0;
-        ecg_state.rr_count = 0U;
-        ecg_state.rr_write_index = 0U;
-    }
-
-    ecg_state.previous_previous_raw = ecg_state.previous_raw;
-    ecg_state.previous_raw = raw;
+    s->mwi_prev_prev = s->mwi_prev;
+    s->mwi_prev = mwi;
+    s->prev_time = now;
 }
 
 void signal_processing_process_ecg(const ecg_sample_t *sample,
