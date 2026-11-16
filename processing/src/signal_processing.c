@@ -58,6 +58,22 @@
 #define PPG_SPO2_MAX_STEP_PERCENT      1.0
 #define PPG_SPO2_HOLD_STREAK_LIMIT     6U
 
+/*
+ * ECG detector timing uses the measured acquisition rate observed on
+ * the target (about 209.7 SPS), not the ADS1115 configured rate.
+ * The raw ECG samples sent to the UI are never modified.
+ */
+#define ECG_SAMPLE_RATE_HZ             209.0
+#define ECG_MIN_RR_SAMPLES             63U   /* 210 SPS / 200 BPM */
+#define ECG_MAX_RR_SAMPLES             315U  /* 210 SPS / 40 BPM */
+#define ECG_REFRACTORY_SAMPLES          53U   /* approximately 250 ms */
+#define ECG_BASELINE_WINDOW_SAMPLES     38U   /* approximately 180 ms */
+#define ECG_MIN_PEAK_PROMINENCE         40.0
+#define ECG_THRESHOLD_RATIO             0.30
+#define ECG_PEAK_AMPLITUDE_EMA_ALPHA    0.20
+#define ECG_HR_HOLD_SAMPLES             ((size_t)(ECG_SAMPLE_RATE_HZ * 3.0))
+#define ECG_RR_HISTORY_LENGTH           5U
+
 
 /*
  * Processamento experimental de PPG.
@@ -108,6 +124,33 @@ static signal_processing_state_t state;
  */
 static sample_rate_monitor_t ppg_rate_monitor;
 static sample_rate_monitor_t ecg_rate_monitor;
+
+typedef struct {
+    /* Detector-only history: raw samples are not altered or replaced. */
+    int detector_initialized;
+    double previous_raw;
+    double previous_previous_raw;
+    double recent_min[ECG_BASELINE_WINDOW_SAMPLES];
+    size_t min_index;
+    size_t samples_seen;
+    size_t samples_since_peak;
+    size_t last_peak_sample;
+    int have_peak;
+
+    double peak_prominence_ema;
+    int peak_prominence_initialized;
+    double rr_ema_seconds;
+    int rr_ema_initialized;
+    size_t rr_samples[ECG_RR_HISTORY_LENGTH];
+    size_t rr_write_index;
+    size_t rr_count;
+
+    int heart_rate_bpm;
+    int heart_rate_valid;
+    size_t samples_since_valid_peak;
+} ecg_processing_state_t;
+
+static ecg_processing_state_t ecg_state;
 
 /*
  * Smooth, rate-limit and hold-over the reported heart rate so a single
@@ -334,6 +377,7 @@ static void signal_processing_calculate_ppg(void)
 void signal_processing_init(void)
 {
     memset(&state, 0, sizeof(state));
+    memset(&ecg_state, 0, sizeof(ecg_state));
     /* alpha = 1 - exp(-2*pi*fc/fs); see PPG_FILTER_CUTOFF_HZ above. */
     state.filter_alpha =
         1.0 - exp(-2.0 * PPG_PI * PPG_FILTER_CUTOFF_HZ / (double)PPG_SAMPLE_RATE_HZ);
@@ -392,6 +436,124 @@ void signal_processing_process_ppg(const max30100_data_t *data,
     result->spo2_valid = state.spo2_valid;
 }
 
+static void signal_processing_process_ecg_sample(const ecg_sample_t *sample)
+{
+    /*
+     * Peak detector operating on the original ADC values.
+     * No baseline subtraction, filtering, scaling or modification is
+     * applied to sample->raw or to result->samples.
+     *
+     * A candidate positive R peak is accepted when it is a local maximum
+     * and its prominence above the minimum observed in the preceding
+     * ~180 ms exceeds an adaptive threshold. The recent minimum is used
+     * only as a reference for detection; it is never written to the ECG
+     * stream or displayed waveform.
+     */
+    const double raw = (double)sample->raw;
+    double recent_min = raw;
+    double prominence;
+    double threshold;
+
+    if (!ecg_state.detector_initialized) {
+        for (size_t i = 0; i < ECG_BASELINE_WINDOW_SAMPLES; ++i)
+            ecg_state.recent_min[i] = raw;
+        ecg_state.previous_raw = raw;
+        ecg_state.previous_previous_raw = raw;
+        ecg_state.detector_initialized = 1;
+    }
+
+    ecg_state.recent_min[ecg_state.min_index] = raw;
+    ecg_state.min_index = (ecg_state.min_index + 1U) % ECG_BASELINE_WINDOW_SAMPLES;
+
+    for (size_t i = 0; i < ECG_BASELINE_WINDOW_SAMPLES; ++i) {
+        if (ecg_state.recent_min[i] < recent_min)
+            recent_min = ecg_state.recent_min[i];
+    }
+
+    ++ecg_state.samples_seen;
+    ++ecg_state.samples_since_valid_peak;
+    ++ecg_state.samples_since_peak;
+
+    /* Confirm previous sample as a local maximum (one-sample delay). */
+    if (ecg_state.samples_seen >= 3U &&
+        ecg_state.previous_raw >= ecg_state.previous_previous_raw &&
+        ecg_state.previous_raw > raw &&
+        ecg_state.samples_since_peak >= ECG_REFRACTORY_SAMPLES) {
+
+        /* The current rolling minimum is a local reference, not DC removal. */
+        prominence = ecg_state.previous_raw - recent_min;
+        threshold = ECG_MIN_PEAK_PROMINENCE;
+        if (ecg_state.peak_prominence_initialized) {
+            const double adaptive =
+                ecg_state.peak_prominence_ema * ECG_THRESHOLD_RATIO;
+            if (adaptive > threshold)
+                threshold = adaptive;
+        }
+
+        if (prominence >= threshold) {
+            const size_t peak_sample = ecg_state.samples_seen - 2U;
+
+            /* Learn typical QRS prominence slowly to tolerate amplitude drift. */
+            if (ecg_state.peak_prominence_initialized) {
+                ecg_state.peak_prominence_ema +=
+                    ECG_PEAK_AMPLITUDE_EMA_ALPHA *
+                    (prominence - ecg_state.peak_prominence_ema);
+            } else {
+                ecg_state.peak_prominence_ema = prominence;
+                ecg_state.peak_prominence_initialized = 1;
+            }
+
+            if (ecg_state.have_peak) {
+                const size_t rr_samples = peak_sample - ecg_state.last_peak_sample;
+
+                if (rr_samples >= ECG_MIN_RR_SAMPLES &&
+                    rr_samples <= ECG_MAX_RR_SAMPLES) {
+                    ecg_state.rr_samples[ecg_state.rr_write_index] = rr_samples;
+                    ecg_state.rr_write_index =
+                        (ecg_state.rr_write_index + 1U) % ECG_RR_HISTORY_LENGTH;
+                    if (ecg_state.rr_count < ECG_RR_HISTORY_LENGTH)
+                        ++ecg_state.rr_count;
+
+                    /* Average the last valid RR intervals for a stable BPM. */
+                    {
+                        double rr_sum = 0.0;
+                        for (size_t i = 0; i < ecg_state.rr_count; ++i)
+                            rr_sum += (double)ecg_state.rr_samples[i];
+
+                        if (ecg_state.rr_count > 0U) {
+                            const double mean_rr_samples =
+                                rr_sum / (double)ecg_state.rr_count;
+                            const double instant_bpm =
+                                60.0 * ECG_SAMPLE_RATE_HZ / mean_rr_samples;
+                            ecg_state.heart_rate_bpm = (int)(instant_bpm + 0.5);
+                            ecg_state.heart_rate_valid = 1;
+                            ecg_state.samples_since_valid_peak = 0U;
+                        }
+                    }
+                } else if (rr_samples > ECG_MAX_RR_SAMPLES) {
+                    /* A long gap: restart RR history with the new beat. */
+                    ecg_state.rr_count = 0U;
+                    ecg_state.rr_write_index = 0U;
+                }
+            }
+
+            ecg_state.last_peak_sample = peak_sample;
+            ecg_state.have_peak = 1;
+            ecg_state.samples_since_peak = 0U;
+        }
+    }
+
+    if (ecg_state.samples_since_valid_peak > ECG_HR_HOLD_SAMPLES) {
+        ecg_state.heart_rate_valid = 0;
+        ecg_state.have_peak = 0;
+        ecg_state.rr_count = 0U;
+        ecg_state.rr_write_index = 0U;
+    }
+
+    ecg_state.previous_previous_raw = ecg_state.previous_raw;
+    ecg_state.previous_raw = raw;
+}
+
 void signal_processing_process_ecg(const ecg_sample_t *sample,
                                    signal_processing_ecg_result_t *result)
 {
@@ -401,13 +563,15 @@ void signal_processing_process_ecg(const ecg_sample_t *sample,
         result->samples[0] = *sample;
         result->sample_count = 1U;
         sample_rate_monitor_feed(&ecg_rate_monitor, 1U);
+        signal_processing_process_ecg_sample(sample);
     }
-    /* HR atualmente é estimada pelo algoritmo PPG; não inferir HR do ECG aqui. */
-    result->heart_rate_bpm = state.heart_rate_bpm;
-    result->heart_rate_valid = state.heart_rate_valid;
+
+    result->heart_rate_bpm = ecg_state.heart_rate_bpm;
+    result->heart_rate_valid = ecg_state.heart_rate_valid;
 }
 
 void signal_processing_deinit(void)
 {
     memset(&state, 0, sizeof(state));
+    memset(&ecg_state, 0, sizeof(ecg_state));
 }
