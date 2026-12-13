@@ -6,7 +6,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define MAX30100_I2C_ADDRESS 0x57
 #define MAX30100_FIFO_CAPACITY 16
 
 /*
@@ -19,7 +18,7 @@
  * then derived automatically at build time:
  *   - drivers/src/max30100.c builds the SPO2_CONFIG register value
  *     (SPO2_SR bits + LED pulse width bits) from this one setting.
- *   - processing/src/signal_processing.c derives its analysis window
+ *   - processing/src/ppg_processing.c derives its analysis window
  *     size, minimum peak distance and noise-filter cutoff from
  *     PPG_SAMPLE_RATE_HZ below, so it keeps working correctly at
  *     whatever rate is configured here.
@@ -91,7 +90,7 @@
               (uint8_t)(MAX30100_SPO2_SR_BITS << 2) | \
               MAX30100_LED_PW_BITS)
 
-/* Effective PPG sample rate in Hz, consumed by signal_processing.c. */
+/* Effective PPG sample rate in Hz, consumed by ppg_processing.c. */
 #define PPG_SAMPLE_RATE_HZ ((unsigned)(PPG_SAMPLE_RATE_SPS))
 
 /*
@@ -99,19 +98,25 @@
  * configured LED_PW. The actual ADC resolution is (13 + LED_PW_BITS)
  * bits, so the raw word must be right-shifted by (3 - LED_PW_BITS) to
  * recover the right-justified sample value. Used by
- * max30100_read_fifo_sample() in max30100.c; must stay in sync with
+ * max30100ReadFifoSample() in max30100.c; must stay in sync with
  * whatever LED_PW the selected PPG_SAMPLE_RATE_SPS maps to above.
  */
 #define MAX30100_FIFO_SAMPLE_SHIFT ((unsigned)(3U - MAX30100_LED_PW_BITS))
 
+/**
+ * @brief One IR/RED sample read from the FIFO.
+ */
 typedef struct {
-    uint16_t ir;
-    uint16_t red;
-} max30100_sample_t;
+    uint16_t ir;    /**< Infrared channel. */
+    uint16_t red;   /**< Red channel. */
+    } max30100_sample_t;
 
+/**
+ * @brief Samples drained from the FIFO in one max30100ReadFifo() call.
+ */
 typedef struct {
-    max30100_sample_t samples[MAX30100_FIFO_CAPACITY];
-    size_t sample_count;
+    max30100_sample_t samples[MAX30100_FIFO_CAPACITY];  /**< Drained samples. */
+    size_t sampleCount;                                 /**< Valid entries in samples. */
 #if INSTRUMENTATION_ENABLED
     /*
      * Value of the FIFO Overflow Counter (OVF_COUNTER) register read
@@ -119,19 +124,44 @@ typedef struct {
      * last time the FIFO was fully drained. Only populated when
      * INSTRUMENTATION_ENABLED is set.
      */
-    uint8_t fifo_overflow_counter;
+    uint8_t fifoOverflowCounter;
 #endif
-} max30100_data_t;
+    } max30100_data_t;
 
+/**
+ * @brief MAX30100 driver state.
+ */
 typedef struct {
-    i2c_bus_t *bus;
-    uint8_t address;
-    int started;
-} max30100_t;
+    i2c_bus_t *bus;     /**< Shared I2C bus (not owned). */
+    uint8_t address;    /**< 7-bit device address. */
+    int started;        /**< Non-zero once max30100Start() succeeded. */
+    } max30100_t;
 
-int max30100_init(max30100_t *sensor, i2c_bus_t *bus);
-int max30100_start(max30100_t *sensor);
-int max30100_read_fifo(max30100_t *sensor, max30100_data_t *data);
-void max30100_deinit(max30100_t *sensor);
+/** @brief Binds the driver to an open I2C bus and the device's 7-bit address, and probes the chip. */
+int
+max30100Init (
+    max30100_t *sensor,
+    i2c_bus_t *bus,
+    uint8_t address
+    );
+
+/** @brief Resets and configures the sensor for SpO2 mode. */
+int
+max30100Start (
+    max30100_t *sensor
+    );
+
+/** @brief Drains the FIFO into @p data. */
+int
+max30100ReadFifo (
+    max30100_t *sensor,
+    max30100_data_t *data
+    );
+
+/** @brief Clears the driver state. */
+void
+max30100Deinit (
+    max30100_t *sensor
+    );
 
 #endif

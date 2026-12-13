@@ -39,10 +39,23 @@
 /* +/-4.096 V FSR: 4.096 / 32768 = 125 uV per LSB */
 #define ADS1115_LSB_VOLTS        (4.096f / 32768.0f)
 
-static int ads1115_write_register(
+/**
+ * @brief Writes a 16-bit register (big-endian on the wire).
+ *
+ * @param[in] adc   Driver state.
+ * @param[in] reg   Register address.
+ * @param[in] value Value to write.
+ *
+ * @retval 0       Success.
+ * @retval -EINVAL The driver has no bus.
+ * @retval <0      Negative errno from i2cBusWriteRegBuf().
+ */
+static int
+ads1115WriteRegister (
     ads1115_ecg_t *adc,
     uint8_t reg,
-    uint16_t value)
+    uint16_t value
+    )
 {
     uint8_t data[2] = {
         (uint8_t)(value >> 8),
@@ -52,7 +65,7 @@ static int ads1115_write_register(
     if (!adc || !adc->bus)
         return -EINVAL;
 
-    return i2c_bus_write_reg_buf(
+    return i2cBusWriteRegBuf(
         adc->bus,
         adc->address,
         reg,
@@ -60,10 +73,23 @@ static int ads1115_write_register(
         sizeof(data));
 }
 
-static int ads1115_read_register(
+/**
+ * @brief Reads a 16-bit register (big-endian on the wire).
+ *
+ * @param[in]  adc   Driver state.
+ * @param[in]  reg   Register address.
+ * @param[out] value Receives the register value.
+ *
+ * @retval 0       Success.
+ * @retval -EINVAL A pointer is NULL or the driver has no bus.
+ * @retval <0      Negative errno from i2cBusReadReg().
+ */
+static int
+ads1115ReadRegister (
     ads1115_ecg_t *adc,
     uint8_t reg,
-    uint16_t *value)
+    uint16_t *value
+    )
 {
     uint8_t data[2];
     int ret;
@@ -71,7 +97,7 @@ static int ads1115_read_register(
     if (!adc || !adc->bus || !value)
         return -EINVAL;
 
-    ret = i2c_bus_read_reg(
+    ret = i2cBusReadReg(
         adc->bus,
         adc->address,
         reg,
@@ -86,7 +112,15 @@ static int ads1115_read_register(
     return 0;
 }
 
-static uint64_t ads1115_timestamp_ns(void)
+/**
+ * @brief Returns the current CLOCK_MONOTONIC time in nanoseconds.
+ *
+ * @return Time in ns, or 0 if the clock could not be read.
+ */
+static uint64_t
+ads1115TimestampNs (
+    void
+    )
 {
     struct timespec ts;
 
@@ -97,7 +131,24 @@ static uint64_t ads1115_timestamp_ns(void)
          + (uint64_t)ts.tv_nsec;
 }
 
-int ads1115_ecg_init(ads1115_ecg_t *adc, i2c_bus_t *bus)
+/**
+ * @brief Initializes the driver using an already-open I2C bus.
+ *
+ * @param[out] adc     Driver state to initialise.
+ * @param[in]  bus     Open I2C bus shared with other devices.
+ * @param[in]  address 7-bit I2C address of the device (set by the ADDR pin wiring).
+ *
+ * @retval 0       Success.
+ * @retval -EINVAL A pointer is NULL or the bus is closed.
+ *
+ * @note No I2C traffic happens here; see ads1115EcgStart().
+ */
+int
+ads1115EcgInit (
+    ads1115_ecg_t *adc,
+    i2c_bus_t *bus,
+    uint8_t address
+    )
 {
     if (!adc || !bus || bus->fd < 0)
         return -EINVAL;
@@ -105,13 +156,29 @@ int ads1115_ecg_init(ads1115_ecg_t *adc, i2c_bus_t *bus)
     memset(adc, 0, sizeof(*adc));
 
     adc->bus = bus;
-    adc->address = ADS1115_I2C_ADDRESS;
-    adc->lsb_volts = ADS1115_LSB_VOLTS;
+    adc->address = address;
+    adc->lsbVolts = ADS1115_LSB_VOLTS;
 
     return 0;
 }
 
-int ads1115_ecg_start(ads1115_ecg_t *adc)
+/**
+ * @brief Starts continuous conversion.
+ *
+ * Configures AIN0, +/-4.096 V FSR, continuous mode, 250 SPS and
+ * ALERT/RDY conversion-ready signaling (threshold registers first, then
+ * the config register).
+ *
+ * @param[in,out] adc Initialised driver state.
+ *
+ * @retval 0       Success; the driver is started.
+ * @retval -EINVAL The driver was not initialised.
+ * @retval <0      Negative errno from the failing register write.
+ */
+int
+ads1115EcgStart (
+    ads1115_ecg_t *adc
+    )
 {
     int ret;
 
@@ -119,7 +186,7 @@ int ads1115_ecg_start(ads1115_ecg_t *adc)
         return -EINVAL;
 
     /* Configure lower threshold first. */
-    ret = ads1115_write_register(
+    ret = ads1115WriteRegister(
         adc,
         ADS1115_REG_LO_THRESH,
         ADS1115_LO_THRESH_VALUE);
@@ -128,7 +195,7 @@ int ads1115_ecg_start(ads1115_ecg_t *adc)
         return ret;
 
     /* Configure upper threshold. */
-    ret = ads1115_write_register(
+    ret = ads1115WriteRegister(
         adc,
         ADS1115_REG_HI_THRESH,
         ADS1115_HI_THRESH_VALUE);
@@ -137,7 +204,7 @@ int ads1115_ecg_start(ads1115_ecg_t *adc)
         return ret;
 
     /* Start continuous conversion with the selected configuration. */
-    ret = ads1115_write_register(
+    ret = ads1115WriteRegister(
         adc,
         ADS1115_REG_CONFIG,
         ADS1115_CONFIG_ECG);
@@ -150,9 +217,23 @@ int ads1115_ecg_start(ads1115_ecg_t *adc)
     return 0;
 }
 
-int ads1115_ecg_read_conversion(
+/**
+ * @brief Reads the latest conversion result.
+ *
+ * @param[in]  adc    Started driver state.
+ * @param[out] sample Receives the raw count, voltage and timestamp.
+ *
+ * @retval 0       Success.
+ * @retval -EINVAL A pointer is NULL or the driver is not started.
+ * @retval <0      Negative errno from the register read.
+ *
+ * @note Call after the ALERT/RDY event has been detected.
+ */
+int
+ads1115EcgReadConversion (
     ads1115_ecg_t *adc,
-    ecg_sample_t *sample)
+    ecg_sample_t *sample
+    )
 {
     uint16_t raw;
     int ret;
@@ -160,7 +241,7 @@ int ads1115_ecg_read_conversion(
     if (!adc || !adc->bus || !sample || !adc->started)
         return -EINVAL;
 
-    ret = ads1115_read_register(
+    ret = ads1115ReadRegister(
         adc, ADS1115_REG_CONVERSION, &raw);
 
     if (ret < 0)
@@ -168,13 +249,21 @@ int ads1115_ecg_read_conversion(
 
     /* Conversion result is a signed 16-bit two's-complement value. */
     sample->raw = (int16_t)raw;
-    sample->voltage_v = (float)sample->raw * adc->lsb_volts;
-    sample->timestamp_ns = ads1115_timestamp_ns();
+    sample->voltageV = (float)sample->raw * adc->lsbVolts;
+    sample->timestampNs = ads1115TimestampNs();
 
     return 0;
 }
 
-void ads1115_ecg_deinit(ads1115_ecg_t *adc)
+/**
+ * @brief Clears the driver state. Does not close the shared I2C bus.
+ *
+ * @param[in,out] adc Driver state; may be NULL.
+ */
+void
+ads1115EcgDeinit (
+    ads1115_ecg_t *adc
+    )
 {
     if (adc)
         memset(adc, 0, sizeof(*adc));
